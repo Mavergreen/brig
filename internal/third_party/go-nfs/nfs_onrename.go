@@ -76,6 +76,11 @@ func onRename(ctx context.Context, w *response, userHandle Handler) error {
 	fromLoc := fs.Join(append(fromPath, string(from.Filename))...)
 	toLoc := fs.Join(append(toPath, string(to.Filename))...)
 
+	// brig: hold the handler's rename lock from the rename until its handles
+	// are re-pointed, so no name is forgotten in between.
+	if rl, ok := userHandle.(interface{ RenameLock() func() }); ok {
+		defer rl.RenameLock()()
+	}
 	err = fs.Rename(fromLoc, toLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -87,7 +92,13 @@ func onRename(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusIO, err}
 	}
 
-	if err := userHandle.InvalidateHandle(fs, oldHandle); err != nil {
+	// brig: NFS clients keep a file's handle across a rename, so re-point
+	// handles under the old name rather than invalidating the moved one.
+	if rh, ok := userHandle.(interface {
+		RenameHandle(billy.Filesystem, []string, []string)
+	}); ok {
+		rh.RenameHandle(fs, append(append([]string{}, fromPath...), string(from.Filename)), append(append([]string{}, toPath...), string(to.Filename)))
+	} else if err := userHandle.InvalidateHandle(fs, oldHandle); err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 

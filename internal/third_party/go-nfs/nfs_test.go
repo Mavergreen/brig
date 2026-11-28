@@ -122,10 +122,7 @@ func TestNFS(t *testing.T) {
 		_ = nfs.Serve(listener, cacheHelper)
 	}()
 
-	c, err := rpc.DialTCP(listener.Addr().Network(), listener.Addr().(*net.TCPAddr).String(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := dialRPC(t, listener.Addr().(*net.TCPAddr).String()) // brig: retries a busy local port
 	defer c.Close()
 
 	var mounter nfsc.Mount
@@ -473,10 +470,7 @@ func TestReadEOF(t *testing.T) {
 		_ = nfs.Serve(listener, cacheHelper)
 	}()
 
-	c, err := rpc.DialTCP(listener.Addr().Network(), listener.Addr().(*net.TCPAddr).String(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := dialRPC(t, listener.Addr().(*net.TCPAddr).String()) // brig: retries a busy local port
 	defer c.Close()
 
 	var mounter nfsc.Mount

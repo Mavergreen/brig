@@ -209,8 +209,12 @@ func (s *SetFileAttributes) Apply(changer billy.Change, fs billy.Filesystem, fil
 		return nil
 	}
 	curr := ToFileAttribute(curOS, file)
+	// brig: a symlink has no mode or times of its own on Linux; chmod and
+	// utimes would follow it and change its target (or fail on a dangling
+	// one, after SYMLINK made it). Leave them be.
+	isLink := curOS.Mode()&os.ModeSymlink != 0
 
-	if s.SetMode != nil {
+	if s.SetMode != nil && !isLink {
 		mode := os.FileMode(*s.SetMode) & os.ModePerm
 		if mode != curr.Mode().Perm() {
 			if changer == nil {
@@ -266,7 +270,7 @@ func (s *SetFileAttributes) Apply(changer billy.Change, fs billy.Filesystem, fil
 		}
 	}
 
-	if s.SetAtime != nil || s.SetMtime != nil {
+	if (s.SetAtime != nil || s.SetMtime != nil) && !isLink {
 		atime := curr.Atime.Native()
 		if s.SetAtime != nil {
 			atime = s.SetAtime

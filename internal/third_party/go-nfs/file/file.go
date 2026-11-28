@@ -9,6 +9,7 @@ type FileInfo struct {
 	Major  uint32
 	Minor  uint32
 	Fileid uint64
+	Dev    uint64 // brig: with Fileid, the key of a file handle
 }
 
 // GetInfo extracts some non-standardized items from the result of a Stat call.

@@ -4,17 +4,25 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io/fs"
+	"os"
+	pathpkg "path"
 	"reflect"
+	"strings"
 	"sync"
 
 	"github.com/Mavergreen/brig/internal/third_party/go-nfs"
+	"github.com/Mavergreen/brig/internal/third_party/go-nfs/file"
 
 	"github.com/go-git/go-billy/v5"
-	"github.com/google/uuid"
 	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // NewCachingHandler wraps a handler to provide a basic to/from-file handle cache.
+//
+// brig: handles are keyed by (device, inode) and kept in an unbounded map,
+// so they survive renames and big trees. limit now bounds only the cache of
+// directory listings, and sets HandleLimit (which READDIR uses to size a
+// reply).
 func NewCachingHandler(h nfs.Handler, limit int) nfs.Handler {
 	return NewCachingHandlerWithVerifierLimit(h, limit, limit)
 }
@@ -24,137 +32,352 @@ func NewCachingHandlerWithVerifierLimit(h nfs.Handler, limit int, verifierLimit 
 	if limit < 2 || verifierLimit < 2 {
 		nfs.Log.Warnf("Caching handler created with insufficient cache to support directory listing", "size", limit, "verifiers", verifierLimit)
 	}
-	cache, _ := lru.New[uuid.UUID, entry](limit)
 	verifiers, _ := lru.New[uint64, verifier](verifierLimit)
 	return &CachingHandler{
 		Handler:         h,
-		activeHandles:   cache,
-		reverseHandles:  make(map[string][]uuid.UUID),
+		nodes:           make(map[handleKey]*node),
+		byPath:          make(map[string]handleKey),
+		added:           make(map[string]uint64),
+		sweepAt:         minSweep,
 		activeVerifiers: verifiers,
 		cacheLimit:      limit,
 	}
 }
 
-// CachingHandler implements to/from handle via an LRU cache.
+// CachingHandler implements to/from handle over a map keyed by (device, inode).
 type CachingHandler struct {
 	nfs.Handler
-	activeHandles    *lru.Cache[uuid.UUID, entry]
-	reverseHandles   map[string][]uuid.UUID
-	reverseHandlesMu sync.RWMutex
-	activeVerifiers  *lru.Cache[uint64, verifier]
-	cacheLimit       int
+	mu              sync.Mutex
+	nodes           map[handleKey]*node
+	byPath          map[string]handleKey // joined path -> key, every name of every node
+	added           map[string]uint64    // joined path -> gen when last recorded
+	gen             uint64               // counts names recorded
+	nextSynthetic   uint64
+	sweepAt         int          // sweep dead names once this many nodes exist
+	renaming        sync.RWMutex // held shared across each RENAME, exclusively to forget names
+	activeVerifiers *lru.Cache[uint64, verifier]
+	cacheLimit      int
 }
 
-type entry struct {
-	f billy.Filesystem
-	p []string
+// handleKey is a file's identity: its device and inode. A filesystem whose
+// FileInfo carries neither (an in-memory one) gets a synthetic key per path,
+// with dev set to syntheticDev.
+type handleKey struct {
+	dev, ino uint64
 }
 
-// ToHandle takes a file and represents it with an opaque handle to reference it.
-// In stateless nfs (when it's serving a unix fs) this can be the device + inode
-// but we can generalize with a stateful local cache of handed out IDs.
-func (c *CachingHandler) ToHandle(f billy.Filesystem, path []string) []byte {
-	joinedPath := f.Join(path...)
+const syntheticDev = ^uint64(0)
 
-	if handle := c.searchReverseCache(f, joinedPath); handle != nil {
-		return handle
-	}
+// minSweep is the node count at which the first sweep for dead names runs.
+const minSweep = 1024
 
-	id := uuid.New()
+func (k handleKey) synthetic() bool { return k.dev == syntheticDev }
 
-	newPath := make([]string, len(path))
-
-	copy(newPath, path)
-	evictedKey, evictedPath, ok := c.activeHandles.GetOldest()
-	if evicted := c.activeHandles.Add(id, entry{f, newPath}); evicted && ok {
-		rk := evictedPath.f.Join(evictedPath.p...)
-		c.evictReverseCache(rk, evictedKey)
-	}
-
-	c.appendReverseHandle(joinedPath, id)
-	b, _ := id.MarshalBinary()
-
+func (k handleKey) bytes() []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint64(b[0:8], k.dev)
+	binary.BigEndian.PutUint64(b[8:16], k.ino)
 	return b
 }
 
-// FromHandle converts from an opaque handle to the file it represents
-func (c *CachingHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error) {
-	id, err := uuid.FromBytes(fh)
-	if err != nil {
-		return nil, []string{}, err
+func keyFromBytes(fh []byte) (handleKey, bool) {
+	if len(fh) != 16 {
+		return handleKey{}, false
+	}
+	return handleKey{binary.BigEndian.Uint64(fh[0:8]), binary.BigEndian.Uint64(fh[8:16])}, true
+}
+
+// node is one file and every name it is known by (more than one for a hard link).
+type node struct {
+	f     billy.Filesystem
+	paths [][]string
+}
+
+func joinKey(path []string) string { return strings.Join(path, "/") }
+
+// canonical is path with "", "." and ".." components resolved lexically and
+// any "/" inside a component split out, as the exported filesystem reads
+// it. brig: every spelling of a name (x, ./x, .//x) then maps to one entry,
+// so aliases can't grow the map.
+func canonical(path []string) []string {
+	c := pathpkg.Clean("/" + strings.Join(path, "/"))
+	if c == "/" {
+		return []string{}
+	}
+	return strings.Split(c[1:], "/")
+}
+
+func statKey(f billy.Filesystem, path []string) (handleKey, bool) {
+	info, err := f.Lstat(f.Join(path...))
+	if err != nil || info == nil {
+		return handleKey{}, false
+	}
+	return infoKey(info)
+}
+
+func infoKey(info os.FileInfo) (handleKey, bool) {
+	fi := file.GetInfo(info)
+	if fi == nil || (fi.Dev == 0 && fi.Fileid == 0) {
+		return handleKey{}, false
+	}
+	return handleKey{fi.Dev, fi.Fileid}, true
+}
+
+// addPathLocked records path as a name of k, and forgets it as a name of any
+// other node.
+func (c *CachingHandler) addPathLocked(f billy.Filesystem, k handleKey, path []string) {
+	jp := joinKey(path)
+	if old, ok := c.byPath[jp]; ok && old != k {
+		c.dropPathLocked(old, jp)
+	}
+	c.byPath[jp] = k
+	c.gen++
+	c.added[jp] = c.gen
+	n, ok := c.nodes[k]
+	if !ok {
+		n = &node{f: f}
+		c.nodes[k] = n
+	}
+	for _, p := range n.paths {
+		if joinKey(p) == jp {
+			return
+		}
+	}
+	n.paths = append(n.paths, append([]string{}, path...))
+}
+
+// dropPathLocked forgets jp as a name of k, and k itself once it has no names.
+func (c *CachingHandler) dropPathLocked(k handleKey, jp string) {
+	if c.byPath[jp] == k {
+		delete(c.byPath, jp)
+		delete(c.added, jp)
+	}
+	n, ok := c.nodes[k]
+	if !ok {
+		return
+	}
+	kept := n.paths[:0]
+	for _, p := range n.paths {
+		if joinKey(p) != jp {
+			kept = append(kept, p)
+		}
+	}
+	n.paths = kept
+	if len(n.paths) == 0 {
+		delete(c.nodes, k)
+	}
+}
+
+// ToHandle takes a file and represents it with an opaque handle to reference it.
+// brig: the handle is the file's (device, inode), as for a stateless unix
+// server; the map from it back to a path is unbounded, and swept of dead
+// names as it grows. A name that doesn't exist gets a handle that is never
+// recorded (RENAME and REMOVE ask for one before acting), so a stream of
+// missing names can't grow the map. Names are recorded canonical.
+func (c *CachingHandler) ToHandle(f billy.Filesystem, path []string) []byte {
+	path = canonical(path)
+	info, err := f.Lstat(f.Join(path...))
+	if err != nil || info == nil {
+		c.mu.Lock()
+		c.nextSynthetic++
+		k := handleKey{syntheticDev, c.nextSynthetic}
+		c.mu.Unlock()
+		return k.bytes()
+	}
+	k, ok := infoKey(info)
+	c.mu.Lock()
+	if !ok {
+		if old, found := c.byPath[joinKey(path)]; found && old.synthetic() && reflect.DeepEqual(c.nodes[old].f, f) {
+			k = old
+		} else {
+			c.nextSynthetic++
+			k = handleKey{syntheticDev, c.nextSynthetic}
+		}
+	}
+	c.addPathLocked(f, k, path)
+	sweep := len(c.nodes) >= c.sweepAt
+	c.mu.Unlock()
+	if sweep {
+		c.sweep()
+	}
+	return k.bytes()
+}
+
+// alive reports whether path still names k.
+func alive(f billy.Filesystem, k handleKey, path []string) bool {
+	if k.synthetic() {
+		_, err := f.Lstat(f.Join(path...))
+		return err == nil
+	}
+	got, ok := statKey(f, path)
+	return ok && got == k
+}
+
+// sweep forgets every name that no longer names its file. It stats every
+// name holding no lock, so handle lookups and renames go on meanwhile.
+// Then, excluding renames (so a name moved on disk but not yet re-pointed
+// isn't lost), it stats again only the names it found dead, and forgets
+// those still dead and not recorded again since its snapshot.
+func (c *CachingHandler) sweep() {
+	type name struct {
+		k  handleKey
+		f  billy.Filesystem
+		p  []string
+		jp string
+	}
+	c.mu.Lock()
+	var names []name
+	for k, n := range c.nodes {
+		for _, p := range n.paths {
+			names = append(names, name{k, n.f, p, joinKey(p)})
+		}
+	}
+	gen := c.gen
+	c.mu.Unlock()
+
+	var dead []name
+	for _, n := range names {
+		if !alive(n.f, n.k, n.p) {
+			dead = append(dead, n)
+		}
 	}
 
-	if f, ok := c.activeHandles.Get(id); ok {
-		for _, k := range c.activeHandles.Keys() {
-			candidate, _ := c.activeHandles.Peek(k)
-			if hasPrefix(f.p, candidate.p) {
-				_, _ = c.activeHandles.Get(k)
-			}
+	c.renaming.Lock()
+	defer c.renaming.Unlock()
+	stillDead := dead[:0]
+	for _, n := range dead {
+		if !alive(n.f, n.k, n.p) {
+			stillDead = append(stillDead, n)
 		}
-		if ok {
-			newP := make([]string, len(f.p))
-			copy(newP, f.p)
-			return f.f, newP, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, n := range stillDead {
+		if c.byPath[n.jp] == n.k && c.added[n.jp] <= gen {
+			c.dropPathLocked(n.k, n.jp)
+		}
+	}
+	c.sweepAt = max(minSweep, 2*len(c.nodes))
+}
+
+// RenameLock is held by the server across a RENAME and its RenameHandle.
+// brig: forgetting names (sweep, InvalidateHandle) waits for it, so a name
+// already moved on disk but not yet re-pointed is never dropped.
+func (c *CachingHandler) RenameLock() func() {
+	c.renaming.RLock()
+	return c.renaming.RUnlock
+}
+
+// FromHandle converts from an opaque handle to the file it represents.
+// brig: a name is used only while it still names the same inode. It never
+// forgets a name (that is the sweep's job), so a lookup racing a rename can
+// fail but can't lose the handle.
+func (c *CachingHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error) {
+	k, ok := keyFromBytes(fh)
+	if !ok {
+		return nil, []string{}, &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusBadHandle}
+	}
+	c.mu.Lock()
+	n, ok := c.nodes[k]
+	var f billy.Filesystem
+	var paths [][]string
+	if ok {
+		f = n.f
+		for _, p := range n.paths {
+			paths = append(paths, append([]string{}, p...))
+		}
+	}
+	c.mu.Unlock()
+	if !ok || len(paths) == 0 {
+		return nil, []string{}, &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
+	}
+	if k.synthetic() {
+		return f, paths[0], nil
+	}
+	for _, p := range paths {
+		if got, ok := statKey(f, p); ok && got == k {
+			return f, p, nil
 		}
 	}
 	return nil, []string{}, &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
 }
 
-func (c *CachingHandler) searchReverseCache(f billy.Filesystem, path string) []byte {
-	uuids := c.getReverseHandles(path)
+// InvalidateHandle is called after a REMOVE or RMDIR. brig: it forgets only
+// the names that no longer resolve to the file, so another hard link to it
+// keeps working.
+func (c *CachingHandler) InvalidateHandle(fs billy.Filesystem, handle []byte) error {
+	k, ok := keyFromBytes(handle)
+	if !ok {
+		return nil
+	}
+	c.renaming.Lock()
+	defer c.renaming.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.nodes[k]
+	if !ok {
+		return nil
+	}
+	for _, p := range append([][]string{}, n.paths...) {
+		if !alive(n.f, k, p) {
+			c.dropPathLocked(k, joinKey(p))
+		}
+	}
+	return nil
+}
 
-	for _, id := range uuids {
-		if candidate, ok := c.activeHandles.Get(id); ok {
-			if reflect.DeepEqual(candidate.f, f) {
-				return id[:]
+// RenameHandle is called after a successful RENAME of from to to. brig: it
+// forgets the names of an overwritten target and re-points every name under
+// from (the file, or a directory and its contents) to the same place under
+// to, so the client's handles keep working.
+func (c *CachingHandler) RenameHandle(f billy.Filesystem, from, to []string) {
+	from, to = canonical(from), canonical(to)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	type move struct {
+		k        handleKey
+		old, new string
+		newPath  []string
+	}
+	var moves []move
+	var dropped []struct {
+		k  handleKey
+		jp string
+	}
+	for jp, k := range c.byPath {
+		n := c.nodes[k]
+		if n == nil {
+			continue
+		}
+		for _, p := range n.paths {
+			if joinKey(p) != jp {
+				continue
+			}
+			switch {
+			case hasPrefix(p, from):
+				np := append(append([]string{}, to...), p[len(from):]...)
+				moves = append(moves, move{k, jp, joinKey(np), np})
+			case hasPrefix(p, to):
+				dropped = append(dropped, struct {
+					k  handleKey
+					jp string
+				}{k, jp})
 			}
 		}
 	}
-
-	return nil
-}
-
-func (c *CachingHandler) evictReverseCache(path string, handle uuid.UUID) {
-	c.reverseHandlesMu.Lock()
-	defer c.reverseHandlesMu.Unlock()
-
-	uuids, ok := c.reverseHandles[path]
-	if !ok {
-		return
+	for _, d := range dropped {
+		c.dropPathLocked(d.k, d.jp)
 	}
-	for i, u := range uuids {
-		if u == handle {
-			c.reverseHandles[path] = append(uuids[:i], uuids[i+1:]...)
-			return
-		}
+	for _, m := range moves {
+		c.dropPathLocked(m.k, m.old)
 	}
-}
-
-func (c *CachingHandler) getReverseHandles(path string) []uuid.UUID {
-	c.reverseHandlesMu.RLock()
-	defer c.reverseHandlesMu.RUnlock()
-	return c.reverseHandles[path]
-}
-
-func (c *CachingHandler) appendReverseHandle(path string, id uuid.UUID) {
-	c.reverseHandlesMu.Lock()
-	defer c.reverseHandlesMu.Unlock()
-	c.reverseHandles[path] = append(c.reverseHandles[path], id)
-}
-
-func (c *CachingHandler) InvalidateHandle(fs billy.Filesystem, handle []byte) error {
-	//Remove from cache
-	id, _ := uuid.FromBytes(handle)
-	entry, ok := c.activeHandles.Get(id)
-	if ok {
-		rk := entry.f.Join(entry.p...)
-		c.evictReverseCache(rk, id)
+	for _, m := range moves {
+		c.addPathLocked(f, m.k, m.newPath)
 	}
-	c.activeHandles.Remove(id)
-	return nil
 }
 
 // HandleLimit exports how many file handles can be safely stored by this cache.
+// brig: handles are unbounded; this is the READDIR sizing hint.
 func (c *CachingHandler) HandleLimit() int {
 	return c.cacheLimit
 }

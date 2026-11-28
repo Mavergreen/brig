@@ -67,8 +67,6 @@ func onMknod(ctx context.Context, w *response, userHandle Handler) error {
 	} else if !parent.IsDir() {
 		return &NFSStatusError{NFSStatusNotDir, nil}
 	}
-	fp := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
-
 	switch nfs_ftype(ftype) {
 	case FTYPE_NF3CHR:
 	case FTYPE_NF3BLK:
@@ -125,6 +123,9 @@ func onMknod(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusBadType, os.ErrInvalid}
 		// end of input.
 	}
+
+	// brig: take the handle once the node exists; handles are keyed by inode.
+	fp := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
 
 	writer := bytes.NewBuffer([]byte{})
 	if err := xdr.Write(writer, uint32(NFSStatusOk)); err != nil {
