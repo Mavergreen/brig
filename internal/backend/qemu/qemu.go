@@ -1,0 +1,472 @@
+// Package qemu is brig's backend on a Linux KVM host: each session cold
+// boots a fresh copy-on-write overlay over the prepared image, on a
+// user-mode network that reaches only the forwards brig names.
+package qemu
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Mavergreen/brig/internal/backend"
+)
+
+// Config is the backend's guest and host facts.
+type Config struct {
+	AdminUser   string        // guest user brig sshes in as; default "brigadmin"
+	AgentUser   string        // owner of a Mount; default "agent"
+	Firmware    Firmware      // zero: FirmwareBeside(the session's Image)
+	BootTimeout time.Duration // QEMU start until ssh answers; default 300 s
+	StopTimeout time.Duration // guest shutdown until QEMU exits; default 60 s
+}
+
+type qemuBackend struct{ cfg Config }
+
+// New returns a Backend with cfg's zero fields defaulted.
+func New(cfg Config) backend.Backend {
+	if cfg.AdminUser == "" {
+		cfg.AdminUser = "brigadmin"
+	}
+	if cfg.AgentUser == "" {
+		cfg.AgentUser = "agent"
+	}
+	if cfg.BootTimeout <= 0 {
+		cfg.BootTimeout = 300 * time.Second
+	}
+	if cfg.StopTimeout <= 0 {
+		cfg.StopTimeout = 60 * time.Second
+	}
+	return &qemuBackend{cfg: cfg}
+}
+
+type session struct {
+	cfg        Config
+	spec       backend.SessionSpec
+	admin      string
+	sshPort    int
+	vncDisplay int
+
+	cmd     *exec.Cmd
+	pid     int           // QEMU's PID, the only process Stop ever signals
+	exited  chan struct{} // closed when QEMU has exited and been reaped
+	waitErr error         // QEMU's exit, once exited is closed
+
+	stopOnce  sync.Once
+	stopErr   error
+	stoppedBy string // "guest", "monitor" or "kill": how Stop ended QEMU
+}
+
+// sunPathMax is the room for a unix socket path, NUL included, on Linux.
+const sunPathMax = 108
+
+var (
+	safeAddr   = regexp.MustCompile(`^[A-Za-z0-9.:\[\]_-]+$`)
+	safeSocket = regexp.MustCompile(`^/[A-Za-z0-9._+/-]+$`)
+	envKey     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	idRE       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	uuidRE     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	macRE      = regexp.MustCompile(`^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$`)
+)
+
+// validate refuses what would break, or inject into, QEMU's comma-parsed
+// options.
+func validate(s backend.SessionSpec, fw Firmware) error {
+	for name, v := range map[string]string{
+		"ID": s.ID, "UUID": s.UUID, "MAC": s.MAC,
+		"Image": s.Image, "Dir": s.Dir, "AdminKey": s.AdminKey,
+	} {
+		if v == "" {
+			return fmt.Errorf("qemu: SessionSpec.%s is empty", name)
+		}
+	}
+	if !idRE.MatchString(s.ID) {
+		return fmt.Errorf("qemu: session ID %q: only letters, digits, '.', '_' and '-'", s.ID)
+	}
+	if !uuidRE.MatchString(s.UUID) {
+		return fmt.Errorf("qemu: UUID %q is not a UUID", s.UUID)
+	}
+	if !macRE.MatchString(s.MAC) {
+		return fmt.Errorf("qemu: MAC %q is not six hex octets", s.MAC)
+	}
+	for _, p := range []string{s.Image, s.Dir, fw.Code, fw.Vars, fw.OpenCore} {
+		if strings.ContainsAny(p, ",") {
+			return fmt.Errorf("qemu: %q: QEMU options can't carry a comma", p)
+		}
+	}
+	for _, f := range s.Forwards {
+		if !safeAddr.MatchString(f.GuestIP) || f.GuestPort <= 0 {
+			return fmt.Errorf("qemu: forward %+v is not ip, port and host:port or socket path", f)
+		}
+		if strings.HasPrefix(f.HostAddr, "/") {
+			// socat parses ':' and ',' in its address, and -netdev ','.
+			if !safeSocket.MatchString(f.HostAddr) || filepath.Clean(f.HostAddr) != f.HostAddr || len(f.HostAddr) >= sunPathMax {
+				return fmt.Errorf("qemu: forward socket %q must be a clean absolute path of letters, digits and ._+-/ under %d bytes", f.HostAddr, sunPathMax)
+			}
+		} else if !safeAddr.MatchString(f.HostAddr) {
+			return fmt.Errorf("qemu: forward %+v is not ip, port and host:port or socket path", f)
+		}
+	}
+	if n := len(filepath.Join(s.Dir, "mon.sock")); n >= sunPathMax {
+		return fmt.Errorf("qemu: session dir %s is too long for its monitor socket (%d bytes, max %d)", s.Dir, n, sunPathMax-1)
+	}
+	return nil
+}
+
+// sessionFiles are the files Start makes in Dir.
+var sessionFiles = []string{"overlay.qcow2", "qemu.log", "serial.log", "qemu.pid", "mon.sock", "known_hosts"}
+
+// Start makes Dir, an overlay over Image, boots QEMU on it and waits for ssh.
+// If the guest never answers, it kills QEMU and says why. A failed Start
+// removes Dir if it made it, else only the files it made there; with Keep,
+// nothing.
+func (b *qemuBackend) Start(ctx context.Context, s backend.SessionSpec) (backend.Session, error) {
+	img, err := filepath.Abs(s.Image)
+	if err != nil {
+		return nil, err
+	}
+	s.Image = img
+	fw := b.cfg.Firmware
+	if fw == (Firmware{}) {
+		fw = FirmwareBeside(img)
+	}
+	if err := validate(s, fw); err != nil {
+		return nil, err
+	}
+	_, statErr := os.Stat(s.Dir)
+	madeDir := errors.Is(statErr, os.ErrNotExist)
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	fail := func(err error) (backend.Session, error) {
+		switch {
+		case s.Keep:
+		case madeDir:
+			os.RemoveAll(s.Dir)
+		default:
+			for _, f := range sessionFiles {
+				os.Remove(filepath.Join(s.Dir, f))
+			}
+		}
+		return nil, err
+	}
+	overlay := filepath.Join(s.Dir, "overlay.qcow2")
+	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", img, overlay).CombinedOutput(); err != nil {
+		return fail(fmt.Errorf("qemu: qemu-img create: %v: %s", err, bytes.TrimSpace(out)))
+	}
+	// The host ports are picked free but not held, so another process can
+	// take one before QEMU binds it; QEMU then exits saying so, and only
+	// that is retried.
+	for attempt := 1; ; attempt++ {
+		q, err := b.boot(ctx, s, fw)
+		if err == nil {
+			return q, nil
+		}
+		if !errors.Is(err, errPortTaken) || attempt == 3 {
+			return fail(err)
+		}
+	}
+}
+
+var errPortTaken = errors.New("a host port QEMU was given was taken")
+
+// portTaken are QEMU's words when a hostfwd or VNC port is already bound.
+var portTaken = []string{"Could not set up host forwarding rule", "Failed to find an available port"}
+
+func (b *qemuBackend) boot(ctx context.Context, s backend.SessionSpec, fw Firmware) (*session, error) {
+	q := &session{cfg: b.cfg, spec: s, admin: b.cfg.AdminUser, exited: make(chan struct{})}
+	var err error
+	if q.sshPort, err = freePort(); err != nil {
+		return nil, err
+	}
+	if s.Screen {
+		if q.vncDisplay, err = freeVNCDisplay(); err != nil {
+			return nil, err
+		}
+	}
+	for _, f := range []string{"qemu.pid", "mon.sock", "serial.log"} {
+		os.Remove(filepath.Join(s.Dir, f))
+	}
+	logf, err := os.Create(filepath.Join(s.Dir, "qemu.log"))
+	if err != nil {
+		return nil, err
+	}
+	defer logf.Close()
+	q.cmd = exec.Command("qemu-system-x86_64", argvWith(s, fw, q.sshPort, q.vncDisplay)...)
+	q.cmd.Stdout, q.cmd.Stderr = logf, logf
+	if err := q.cmd.Start(); err != nil {
+		return nil, fmt.Errorf("qemu: %w", err)
+	}
+	q.pid = q.cmd.Process.Pid
+	go func() {
+		q.waitErr = q.cmd.Wait()
+		close(q.exited)
+	}()
+
+	t0 := time.Now()
+	deadline := t0.Add(b.cfg.BootTimeout)
+	for {
+		select {
+		case <-q.exited:
+			log := q.tail("qemu.log")
+			for _, p := range portTaken {
+				if strings.Contains(log, p) {
+					ports := fmt.Sprintf("ssh port %d", q.sshPort)
+					if s.Screen {
+						ports += fmt.Sprintf(", VNC display %d", q.vncDisplay)
+					}
+					return nil, fmt.Errorf("qemu: %w (%s)\n%s", errPortTaken, ports, log)
+				}
+			}
+			return nil, fmt.Errorf("qemu: QEMU exited (%v) before the guest answered ssh\n%s%s", q.waitErr, log, q.tail("serial.log"))
+		case <-ctx.Done():
+			q.kill()
+			return nil, ctx.Err()
+		default:
+		}
+		if q.ping(ctx) {
+			return q, nil
+		}
+		if time.Now().After(deadline) {
+			q.kill()
+			return nil, fmt.Errorf("qemu: the guest did not answer ssh within %s\n%s%s", b.cfg.BootTimeout, q.tail("serial.log"), q.tail("qemu.log"))
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-q.exited:
+		case <-ctx.Done():
+		}
+	}
+}
+
+// ping says whether the admin user's ssh answers.
+func (q *session) ping(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "ssh", append(q.sshArgs(false), "true")...).Run() == nil
+}
+
+// tail is the end of a file in Dir, labeled, or "" when it is empty.
+func (q *session) tail(name string) string {
+	b, _ := os.ReadFile(filepath.Join(q.spec.Dir, name))
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) > 30 {
+		lines = lines[len(lines)-30:]
+	}
+	s := strings.Join(lines, "\n")
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return "--- end of " + name + " ---\n" + s + "\n"
+}
+
+// kill SIGKILLs QEMU by the PID brig started it with, and reaps it.
+func (q *session) kill() {
+	select {
+	case <-q.exited:
+		return
+	default:
+	}
+	q.cmd.Process.Kill()
+	<-q.exited
+}
+
+func (q *session) running() bool {
+	select {
+	case <-q.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+func freeVNCDisplay() (int, error) {
+	for d := 10; d < 100; d++ {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", 5900+d))
+		if err == nil {
+			l.Close()
+			return d, nil
+		}
+	}
+	return 0, errors.New("qemu: no free VNC display on 127.0.0.1 between :10 and :99")
+}
+
+func (q *session) ssh(ctx context.Context, tty bool, line string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	c := exec.CommandContext(ctx, "ssh", append(q.sshArgs(tty), line)...)
+	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
+	err := c.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, nil
+	case errors.As(err, &ee) && ee.ExitCode() == 255:
+		return 255, fmt.Errorf("qemu: ssh to the guest failed (or the command exited 255)")
+	case errors.As(err, &ee) && ee.ExitCode() >= 0:
+		return ee.ExitCode(), nil
+	default:
+		return -1, fmt.Errorf("qemu: ssh: %w", err)
+	}
+}
+
+// Exec runs e in the guest over the admin user's ssh, through sudo when
+// e.User is someone else. A nonzero exit is not an error.
+func (q *session) Exec(ctx context.Context, e backend.ExecSpec) (int, error) {
+	if len(e.Argv) == 0 {
+		return -1, errors.New("qemu: Exec with no Argv")
+	}
+	for k := range e.Env {
+		if !envKey.MatchString(k) {
+			return -1, fmt.Errorf("qemu: environment name %q", k)
+		}
+	}
+	return q.ssh(ctx, e.TTY, remoteCommand(q.admin, e), e.Stdin, e.Stdout, e.Stderr)
+}
+
+func (q *session) scp(ctx context.Context, args []string) error {
+	out, err := exec.CommandContext(ctx, "scp", args...).CombinedOutput()
+	if err != nil {
+		n := len(args)
+		return fmt.Errorf("qemu: scp %s %s: %v: %s", args[n-2], args[n-1], err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+func (q *session) guest(path string) string { return q.admin + "@127.0.0.1:" + path }
+
+// copyArgs are scp's arguments between host and guest, either way. The
+// host path is made absolute, so a colon in it can't name a remote host
+// and a leading "-" can't be an option.
+func (q *session) copyArgs(toGuest bool, host, guest string) ([]string, error) {
+	h, err := filepath.Abs(host)
+	if err != nil {
+		return nil, err
+	}
+	if toGuest {
+		return q.scpArgs(h, q.guest(guest)), nil
+	}
+	return q.scpArgs(q.guest(guest), h), nil
+}
+
+// CopyIn copies host to guest as the admin user.
+func (q *session) CopyIn(ctx context.Context, host, guest string) error {
+	a, err := q.copyArgs(true, host, guest)
+	if err != nil {
+		return err
+	}
+	return q.scp(ctx, a)
+}
+
+// CopyOut copies guest to host as the admin user.
+func (q *session) CopyOut(ctx context.Context, guest, host string) error {
+	a, err := q.copyArgs(false, host, guest)
+	if err != nil {
+		return err
+	}
+	return q.scp(ctx, a)
+}
+
+// Mount mounts the NFSv3 export a Forward serves at guestIP on guestPath,
+// owned by the agent user.
+func (q *session) Mount(ctx context.Context, guestIP, guestPath string) error {
+	var out bytes.Buffer
+	code, err := q.ssh(ctx, false, mountCommand(guestIP, guestPath, q.cfg.AgentUser), nil, &out, &out)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("qemu: mount %s:/ on %s exited %d: %s", guestIP, guestPath, code, bytes.TrimSpace(out.Bytes()))
+	}
+	return nil
+}
+
+// ScreenAddr is VNC's host address, or "" without Screen.
+func (q *session) ScreenAddr() string {
+	if !q.spec.Screen {
+		return ""
+	}
+	return fmt.Sprintf("127.0.0.1:%d", 5900+q.vncDisplay)
+}
+
+// Stop shuts the guest down and waits up to StopTimeout for QEMU to exit;
+// failing that it quits QEMU from the monitor (10 s), and failing that
+// SIGKILLs the recorded PID.
+//
+// ctx is the force lever: while it is live Stop takes the graceful steps,
+// and once it is done, at any point, Stop skips to the monitor quit and
+// then SIGKILL. So a caller passes a fresh ctx on the first Ctrl-C (say
+// context.WithoutCancel of the signal ctx, with its own cancel) and cancels
+// it on the second; an already-done ctx means "force now". A Stop that
+// had to force says so in its error.
+func (q *session) Stop(ctx context.Context) error {
+	q.stopOnce.Do(func() { q.stopErr = q.stop(ctx) })
+	return q.stopErr
+}
+
+func (q *session) stop(ctx context.Context) error {
+	if !q.running() {
+		q.stoppedBy = "guest"
+		return nil
+	}
+	if ctx.Err() == nil {
+		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		q.ssh(sctx, false, "sudo -n /usr/local/sbin/guest-macosx-shutdown -h", nil, io.Discard, io.Discard)
+		cancel()
+		select {
+		case <-q.exited:
+			q.stoppedBy = "guest"
+			return nil
+		case <-time.After(q.cfg.StopTimeout):
+		case <-ctx.Done():
+		}
+	}
+	why := fmt.Sprintf("the guest did not shut down within %s", q.cfg.StopTimeout)
+	if ctx.Err() != nil {
+		why = "the stop was forced"
+	}
+	if c, err := net.DialTimeout("unix", filepath.Join(q.spec.Dir, "mon.sock"), 5*time.Second); err == nil {
+		io.WriteString(c, "quit\n")
+		var ok bool
+		select {
+		case <-q.exited:
+			ok = true
+		case <-time.After(10 * time.Second):
+		}
+		c.Close()
+		if ok {
+			q.stoppedBy = "monitor"
+			return fmt.Errorf("qemu: %s; QEMU quit from the monitor", why)
+		}
+	}
+	q.kill()
+	q.stoppedBy = "kill"
+	return fmt.Errorf("qemu: %s and QEMU did not quit from the monitor; killed pid %d", why, q.pid)
+}
+
+// Discard removes Dir unless Keep. QEMU must have stopped.
+func (q *session) Discard() error {
+	if q.running() {
+		return errors.New("qemu: Discard of a running session; Stop it first")
+	}
+	if q.spec.Keep {
+		return nil
+	}
+	return os.RemoveAll(q.spec.Dir)
+}
