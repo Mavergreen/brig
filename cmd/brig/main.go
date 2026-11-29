@@ -22,7 +22,8 @@ Flags go before the agent; everything after it goes to the agent unchanged.
   --screen              give the VM a screen, on VNC at the address printed
   --prompts             keep the agent's own permission prompts on
   --allow host:port,... let the VM open HTTPS tunnels to these hosts
-  --clone, --forge, --gui   not built yet
+  --clone               work on a clone of HEAD; the work comes back as brig/<preset>-<id>
+  --forge, --gui        not built yet
 `
 
 func main() {

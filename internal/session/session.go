@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Mavergreen/brig/internal/backend"
+	"github.com/Mavergreen/brig/internal/clone"
 	"github.com/Mavergreen/brig/internal/creds"
 	"github.com/Mavergreen/brig/internal/hostcheck"
 	"github.com/Mavergreen/brig/internal/image"
@@ -67,7 +68,7 @@ type Options struct {
 	Preset preset.Preset // preset.Get(name, image.GuestHome(User)), or preset.Run
 	Args   []string      // after the preset's Argv, unchanged
 	Folder string        // the host folder to mount; "" is the current one
-	// Clone, Forge and GUI are not built yet (Tasks 10 and 11): refused.
+	// Forge and GUI are not built yet (Task 11): refused.
 	Clone, Keep, Screen, GUI, Forge, Prompts bool
 	Allow                                    []string // CONNECT host:port, beyond the preset's
 	User                                     string   // the guest user (image.HostGuestUser)
@@ -83,11 +84,12 @@ type Stdio struct {
 
 // deps are what a session needs from the host, swapped by tests.
 var deps = struct {
-	hostCheck  func() error
-	image      func(d paths.Dirs, user string) (img string, uid int, err error)
-	serveFS    func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error)
-	serveProxy func(ctx context.Context, c proxy.Config, dir string) (string, string, func() error, error)
-	newID      func() string
+	hostCheck   func() error
+	image       func(d paths.Dirs, user string) (img string, uid int, err error)
+	serveFS     func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error)
+	serveProxy  func(ctx context.Context, c proxy.Config, dir string) (string, string, func() error, error)
+	newID       func() string
+	cloneReturn func(folder, work, branch string) (string, error)
 }{
 	hostCheck: func() error { return hostcheck.Check(hostcheck.Root("/"), exec.LookPath) },
 	image: func(d paths.Dirs, user string) (string, int, error) {
@@ -98,9 +100,10 @@ var deps = struct {
 		img, m, err := image.CurrentManifest(d, p, user)
 		return img, m.UID, err
 	},
-	serveFS:    workspace.Serve,
-	serveProxy: proxy.Serve,
-	newID:      paths.NewSessionID,
+	serveFS:     workspace.Serve,
+	serveProxy:  proxy.Serve,
+	newID:       paths.NewSessionID,
+	cloneReturn: clone.Return,
 }
 
 // session is one Run's state.
@@ -112,11 +115,12 @@ type session struct {
 	p   preset.Preset
 	say func(format string, args ...any)
 
-	id, dir string
-	work    string // the workspace's guest path
-	vm      backend.Session
-	undo    []func() // teardown, run last first
-	stopCtx context.Context
+	id, dir   string
+	work      string // the workspace's guest path
+	vm        backend.Session
+	undo      []func() // teardown, run last first
+	returnErr error    // --clone: Return failed; the session dir is kept
+	stopCtx   context.Context
 }
 
 // Run runs o in a fresh VM and returns the command's exit status. A
@@ -167,6 +171,11 @@ func Run(ctx context.Context, d paths.Dirs, b backend.Backend, o Options, stdio 
 			}
 		}
 	}()
+	defer func() {
+		if s.returnErr != nil && err == nil && exit == 0 {
+			exit = 1
+		}
+	}()
 	defer s.teardown()
 
 	code, err := s.run(runCtx)
@@ -198,8 +207,6 @@ func (s *session) teardown() {
 func (s *session) run(ctx context.Context) (int, error) {
 	o := s.o
 	switch {
-	case o.Clone:
-		return 1, errors.New("--clone is not built yet")
 	case o.Forge:
 		return 1, errors.New("--forge is not built yet")
 	case o.GUI:
@@ -267,9 +274,24 @@ func (s *session) run(ctx context.Context) (int, error) {
 	srvCtx, cancelSrv := context.WithCancel(context.WithoutCancel(ctx))
 	s.push(cancelSrv)
 
-	// 5. the workspace.
+	// 5. the workspace: the folder, or with --clone a clone of its HEAD
+	// in the session dir, whose work comes back as a branch once the VM
+	// has stopped and the servers are down, before the dir goes.
+	root := folder
+	if o.Clone {
+		w, note, err := clone.Prepare(folder, s.dir)
+		if err != nil {
+			return 1, err
+		}
+		if note != "" {
+			s.say("--clone: %s", note)
+		}
+		root = w
+		branch := "brig/" + s.p.Name + "-" + s.id
+		s.push(func() { s.giveBack(folder, w, branch) })
+	}
 	wsSock := filepath.Join(s.dir, wsSocket)
-	_, stopWS, err := deps.serveFS(srvCtx, wsSock, folder, workspace.Folder{}, owner)
+	_, stopWS, err := deps.serveFS(srvCtx, wsSock, root, workspace.Folder{}, owner)
 	if err != nil {
 		return 1, err
 	}
@@ -461,8 +483,27 @@ func (s *session) stopVM() {
 	s.vm.Stop(forced) // its "forced" error is the point here
 }
 
+// giveBack returns the clone's work to the folder as a branch. If that
+// fails the session dir is kept, so no work is lost: finish leaves it,
+// and the sweep does too.
+func (s *session) giveBack(folder, work, branch string) {
+	msg, err := deps.cloneReturn(folder, work, branch)
+	if err != nil {
+		s.returnErr = err
+		os.WriteFile(filepath.Join(s.dir, keepFile), nil, 0o600)
+		s.say("could not bring the session's work back: %v", err)
+		s.say("the work is kept in %s", filepath.Join(s.dir, "clone"))
+		return
+	}
+	s.say("%s", msg)
+}
+
 // finish discards the session dir, or says where it is kept.
 func (s *session) finish() {
+	if s.returnErr != nil {
+		s.say("kept the session in %s", s.dir)
+		return
+	}
 	if s.o.Keep {
 		s.say("kept the session in %s", s.dir)
 		return

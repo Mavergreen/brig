@@ -826,10 +826,145 @@ func TestScreenPrintsVNC(t *testing.T) {
 	}
 }
 
+// gitRepo makes e.folder a git repo with one commit, with git pointed at
+// temp config only.
+func (e *env) gitRepo() {
+	e.t.Helper()
+	cfg := filepath.Join(e.home, "gitconfig")
+	os.WriteFile(cfg, []byte("[user]\n\tname = T\n\temail = t@example.com\n"), 0o644)
+	e.t.Setenv("HOME", e.home)
+	e.t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	e.t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	os.WriteFile(filepath.Join(e.folder, "a.txt"), []byte("one\n"), 0o644)
+	for _, a := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-qm", "first"}} {
+		c := exec.Command("git", a...)
+		c.Dir = e.folder
+		if out, err := c.CombinedOutput(); err != nil {
+			e.t.Fatalf("git %v: %v\n%s", a, err, out)
+		}
+	}
+}
+
+func (e *env) branches() string {
+	c := exec.Command("git", "branch", "--list", "brig/*")
+	c.Dir = e.folder
+	out, _ := c.Output()
+	return strings.TrimSpace(string(out))
+}
+
+// --clone serves the clone, not the folder; the guest's work comes back
+// as brig/<preset>-<id> after the VM stops, before the dir goes.
+func TestCloneSessionReturnsBranch(t *testing.T) {
+	e := newEnv(t)
+	e.gitRepo()
+	var served string
+	serve := deps.serveFS
+	deps.serveFS = func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error) {
+		if filepath.Base(sock) == wsSocket {
+			served = root
+			if _, ok := p.(workspace.Folder); !ok {
+				t.Errorf("policy %T", p)
+			}
+		}
+		return serve(ctx, sock, root, p, o)
+	}
+	var cloneAt string
+	e.b.onStop = func() { e.rec.add("vmstop") }
+	ret := deps.cloneReturn
+	deps.cloneReturn = func(folder, work, branch string) (string, error) {
+		e.rec.add("return")
+		return ret(folder, work, branch)
+	}
+	e.b.agent = func(ctx context.Context, x backend.ExecSpec) (int, error) {
+		cloneAt = served
+		os.WriteFile(filepath.Join(served, "made.txt"), []byte("by the guest\n"), 0o644)
+		return 0, nil
+	}
+	o := e.options(preset.Run(nil), "true")
+	o.Clone = true
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	if served == e.folder || filepath.Base(served) != "clone" || !strings.HasPrefix(served, e.d.State) {
+		t.Errorf("served %s, folder %s", served, e.folder)
+	}
+	id := strings.TrimPrefix(filepath.Base(e.b.specs[0].Dir), "")
+	want := "brig/run-" + id
+	if br := e.branches(); !strings.Contains(br, want) {
+		t.Errorf("branches %q, want %s\noutput:\n%s", br, want, e.out)
+	}
+	if !strings.Contains(e.out.String(), want) {
+		t.Errorf("no message naming the branch:\n%s", e.out)
+	}
+	if _, err := os.Stat(filepath.Join(e.folder, "made.txt")); err == nil {
+		t.Error("the guest's file is in the host folder")
+	}
+	if len(e.sessionDirs()) != 0 {
+		t.Errorf("session dirs left: %v", e.sessionDirs())
+	}
+	if _, err := os.Stat(cloneAt); err == nil {
+		t.Error("the clone was not discarded")
+	}
+	ev := e.rec.list()
+	if vi, ri := slices.Index(ev, "vmstop"), slices.Index(ev, "return"); vi < 0 || ri < vi {
+		t.Errorf("Return must run after the VM stops: %v", ev)
+	}
+}
+
+func TestCloneRefusedOutsideGit(t *testing.T) {
+	e := newEnv(t)
+	e.t.Setenv("HOME", e.home)
+	e.t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(e.home, "gitconfig"))
+	e.t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	o := e.options(preset.Run(nil), "true")
+	o.Clone = true
+	if _, err := e.run(o); err == nil {
+		t.Error("ran")
+	}
+	if len(e.b.specs) != 0 || len(e.sessionDirs()) != 0 {
+		t.Error("a VM or session dir was made")
+	}
+}
+
+// R38: when Return fails the session dir is kept, its path and the error
+// are printed, and the sweep leaves it alone.
+func TestCloneReturnFailureKeepsDir(t *testing.T) {
+	e := newEnv(t)
+	e.gitRepo()
+	deps.cloneReturn = func(folder, work, branch string) (string, error) {
+		return "", errors.New("fake return failure")
+	}
+	var stopped bool
+	e.b.onStop = func() { stopped = true }
+	o := e.options(preset.Run(nil), "true")
+	o.Clone = true
+	code, err := e.run(o)
+	if err != nil || code == 0 {
+		t.Errorf("code %d err %v: a failed return should not look like success", code, err)
+	}
+	if !stopped {
+		t.Error("the VM was not stopped")
+	}
+	dirs := e.sessionDirs()
+	if len(dirs) != 1 {
+		t.Fatalf("session dirs %v", dirs)
+	}
+	dir := filepath.Join(e.d.State, "sessions", dirs[0])
+	if _, err := os.Stat(filepath.Join(dir, "clone", "a.txt")); err != nil {
+		t.Errorf("the clone is gone: %v", err)
+	}
+	if out := e.out.String(); !strings.Contains(out, dir) || !strings.Contains(out, "fake return failure") {
+		t.Errorf("output lacks the path and the error:\n%s", out)
+	}
+	sweep(e.d, func(string, ...any) {})
+	if _, err := os.Stat(filepath.Join(dir, "clone")); err != nil {
+		t.Errorf("sweep removed it: %v", err)
+	}
+}
+
 func TestNotYetBuiltFlagsRefused(t *testing.T) {
 	e := newEnv(t)
 	for _, set := range []func(*Options){
-		func(o *Options) { o.Clone = true },
 		func(o *Options) { o.Forge = true },
 		func(o *Options) { o.GUI = true },
 	} {
