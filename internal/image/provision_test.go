@@ -48,6 +48,7 @@ func (s *fakeSession) CopyIn(context.Context, string, string) error  { return ni
 func (s *fakeSession) CopyOut(context.Context, string, string) error { return nil }
 func (s *fakeSession) Mount(context.Context, string, string) error   { return nil }
 func (s *fakeSession) ScreenAddr() string                            { return "" }
+func (s *fakeSession) ScreenPassword() string                        { return "" }
 func (s *fakeSession) Discard() error                                { return nil }
 func (s *fakeSession) Stop(context.Context) error {
 	s.b.stops++

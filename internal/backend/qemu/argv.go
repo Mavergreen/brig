@@ -99,7 +99,7 @@ func argvWith(s backend.SessionSpec, fw Firmware, sshPort, vncDisplay int, incom
 		"-display", "none",
 	}
 	if s.Screen {
-		argv = append(argv, "-vnc", fmt.Sprintf("127.0.0.1:%d", vncDisplay))
+		argv = append(argv, "-vnc", fmt.Sprintf("127.0.0.1:%d,password=on", vncDisplay))
 	}
 	if incoming != "" {
 		argv = append(argv, "-incoming", "exec:cat "+quote(incoming))

@@ -404,7 +404,8 @@ func (s *session) run(ctx context.Context) (int, error) {
 	s.vm = vm
 	s.push(s.stopVM)
 	if o.Screen || o.GUI {
-		fmt.Fprintf(s.io.Err, "VNC: %s\n", vm.ScreenAddr())
+		// The password goes to the user's terminal, and nowhere else.
+		fmt.Fprintf(s.io.Err, "VNC: %s (password %s)\n", vm.ScreenAddr(), vm.ScreenPassword())
 	}
 
 	// 8a. --gui: the user logged in on the console, after a reboot, so

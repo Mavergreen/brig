@@ -155,6 +155,12 @@ func (s *fakeSession) ScreenAddr() string {
 	}
 	return ""
 }
+func (s *fakeSession) ScreenPassword() string {
+	if s.spec.Screen {
+		return "Pw7vNcQ2"
+	}
+	return ""
+}
 func (s *fakeSession) Stop(context.Context) error {
 	if s.b.onStop != nil {
 		s.b.onStop()
@@ -849,9 +855,20 @@ func TestScreenPrintsVNC(t *testing.T) {
 	if _, err := e.run(o); err != nil {
 		t.Fatal(err)
 	}
-	if !e.b.specs[0].Screen || !strings.Contains(e.out.String(), "VNC: 127.0.0.1:5910") {
+	if !e.b.specs[0].Screen || !strings.Contains(e.out.String(), "VNC: 127.0.0.1:5910 (password Pw7vNcQ2)") {
 		t.Errorf("screen %v, output:\n%s", e.b.specs[0].Screen, e.out)
 	}
+	// The password is printed on the user's terminal only: in no file
+	// brig keeps, and on no command the guest sees.
+	filepath.WalkDir(e.d.State, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if b, _ := os.ReadFile(p); strings.Contains(string(b), "Pw7vNcQ2") {
+				t.Errorf("the VNC password is in %s", p)
+			}
+		}
+		return nil
+	})
+	e.noSecretInGuest("Pw7vNcQ2")
 }
 
 // gitRepo makes e.folder a git repo with one commit, with git pointed at

@@ -73,6 +73,7 @@ type Session interface {
 	CopyOut(ctx context.Context, guest, host string) error
 	Mount(ctx context.Context, guestIP, guestPath string) error // NFSv3 from a Forward, as root
 	ScreenAddr() string                                         // "" unless Screen
+	ScreenPassword() string                                     // VNC's password, "" unless Screen; never logged
 	Stop(ctx context.Context) error                             // guest shutdown, then QEMU quit
 	Discard() error                                             // remove Dir unless Keep
 }

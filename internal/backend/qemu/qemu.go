@@ -7,9 +7,11 @@ package qemu
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -64,6 +66,7 @@ type session struct {
 	admin      string
 	sshPort    int
 	vncDisplay int
+	vncPass    string // set over the monitor; on no argv and in no log
 
 	incoming string   // -incoming: the saved state this QEMU resumes, or ""
 	mon      *monitor // the monitor, held from QEMU's start until resumed
@@ -187,6 +190,10 @@ func (b *qemuBackend) Start(ctx context.Context, s backend.SessionSpec) (backend
 	if s.Saved != nil {
 		q, err := b.fastStart(ctx, s, fw)
 		if q != nil {
+			if err := q.lockScreen(ctx); err != nil {
+				q.kill()
+				return fail(err)
+			}
 			return q, nil
 		}
 		if err != nil {
@@ -217,7 +224,60 @@ func (b *qemuBackend) Start(ctx context.Context, s backend.SessionSpec) (backend
 	if err != nil {
 		return fail(err)
 	}
+	if err := q.lockScreen(ctx); err != nil {
+		q.kill()
+		return fail(err)
+	}
 	return q, nil
+}
+
+// vncPassLen is the most VNC's authentication uses.
+const vncPassLen = 8
+
+// lockScreen gives a Screen's VNC server a fresh random password over the
+// monitor. Until then QEMU's password=on refuses every client, so no other
+// local user can reach the screen. The password goes only to the user's
+// terminal (ScreenPassword); the monitor's echo of the command is read
+// and dropped.
+func (q *session) lockScreen(ctx context.Context) error {
+	if !q.spec.Screen {
+		return nil
+	}
+	pw, err := randomPassword(vncPassLen)
+	if err != nil {
+		return err
+	}
+	m, err := q.dialMonitor(ctx)
+	if err != nil {
+		return err
+	}
+	defer m.c.Close()
+	out, err := m.cmd("set_password vnc "+pw, 30*time.Second)
+	if err != nil {
+		return errors.New("qemu: setting the VNC password over the monitor failed")
+	}
+	// The echo of the command is the only line a success prints.
+	for _, l := range strings.Split(out, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.Contains(l, "set_password") {
+			return errors.New("qemu: QEMU refused the VNC password")
+		}
+	}
+	q.vncPass = pw
+	return nil
+}
+
+// randomPassword is n letters and digits from crypto/rand.
+func randomPassword(n int) (string, error) {
+	const set = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b := make([]byte, n)
+	for i := range b {
+		k, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			return "", err
+		}
+		b[i] = set[k.Int64()]
+	}
+	return string(b), nil
 }
 
 // makeOverlay makes Dir/overlay.qcow2 over base, readable by the user
@@ -507,6 +567,9 @@ func (q *session) ScreenAddr() string {
 	}
 	return fmt.Sprintf("127.0.0.1:%d", 5900+q.vncDisplay)
 }
+
+// ScreenPassword is VNC's password, or "" without Screen.
+func (q *session) ScreenPassword() string { return q.vncPass }
 
 // Stop shuts the guest down and waits up to StopTimeout for QEMU to exit;
 // failing that it quits QEMU from the monitor (10 s), and failing that

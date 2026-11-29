@@ -114,6 +114,9 @@ func fakeQEMU(args []string) int {
 					fakeLog("%s", line)
 				case line == "info migrate":
 					fmt.Fprint(c, "Migration status: completed\r\n")
+				case strings.HasPrefix(line, "set_password vnc "):
+					// for the test to compare; a real QEMU keeps it in memory
+					os.WriteFile(filepath.Join(dir, "fake-vncpw"), []byte(strings.TrimPrefix(line, "set_password vnc ")), 0o600)
 				case line == "quit":
 					fakeLog("quit")
 					close(quit)
@@ -564,6 +567,49 @@ func TestOverlayPrivate(t *testing.T) {
 		}
 		if m := fi.Mode().Perm(); m != 0o600 {
 			t.Errorf("%s: overlay mode %o, want 600", name, m)
+		}
+	}
+}
+
+// A screen gets a random 8-character VNC password, set over the monitor
+// after QEMU starts, on a resumed session and on a cold boot alike. It
+// is on no argv and in no file brig keeps.
+func TestScreenPasswordSetOverTheMonitor(t *testing.T) {
+	f := newFast(t)
+	seen := map[string]bool{}
+	for _, id := range []string{"a", "b"} { // a resumes; b cold boots, the identity held
+		s := f.spec(id)
+		s.Screen = true
+		vm := f.start(s)
+		pw := vm.ScreenPassword()
+		if len(pw) != 8 || seen[pw] {
+			t.Fatalf("%s: password %q", id, pw)
+		}
+		seen[pw] = true
+		var got []byte
+		for range 500 {
+			if got, _ = os.ReadFile(filepath.Join(s.Dir, "fake-vncpw")); len(got) > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if string(got) != pw {
+			t.Errorf("%s: the monitor set %q, the session says %q", id, got, pw)
+		}
+		if strings.Contains(strings.Join(argvOf(t, s.Dir), " "), pw) {
+			t.Errorf("%s: the password is on QEMU's argv", id)
+		}
+		ents, _ := os.ReadDir(s.Dir)
+		for _, e := range ents {
+			if e.Name() == "fake-vncpw" || e.IsDir() {
+				continue
+			}
+			if b, _ := os.ReadFile(filepath.Join(s.Dir, e.Name())); strings.Contains(string(b), pw) {
+				t.Errorf("%s: the password is in %s", id, e.Name())
+			}
+		}
+		if strings.Contains(f.logText(), pw) || strings.Contains(strings.Join(*f.notes, "\n"), pw) {
+			t.Errorf("%s: the password is in a log or note", id)
 		}
 	}
 }

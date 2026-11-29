@@ -111,8 +111,9 @@ func TestArgvScreenLoopbackOnly(t *testing.T) {
 	s := spec()
 	s.Screen = true
 	argv := Argv(s, 40022, 17)
-	if got := one(t, argv, "-vnc"); got != "127.0.0.1:17" {
-		t.Errorf("-vnc %q, want 127.0.0.1:17", got)
+	// The password is set over the monitor once QEMU runs, never on argv.
+	if got := one(t, argv, "-vnc"); got != "127.0.0.1:17,password=on" {
+		t.Errorf("-vnc %q, want 127.0.0.1:17,password=on", got)
 	}
 }
 
