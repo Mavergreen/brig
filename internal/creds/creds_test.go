@@ -345,3 +345,28 @@ func TestSaveOAuthTakesLock(t *testing.T) {
 		t.Fatalf("%+v %v", o, err)
 	}
 }
+
+func TestKind(t *testing.T) {
+	d := testDirs(t)
+	for _, c := range []struct{ agent, secret, want string }{
+		{"a", "sk-ant-oat01-0123456789abcdef", KindToken},
+		{"b", "sk-ant-api03-0123456789abcdef", KindAPIKey},
+		{"c", "sk-proj-0123456789abcdef", KindAPIKey},
+	} {
+		if err := Save(d, c.agent, c.secret); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Kind(d, c.agent); err != nil || got != c.want {
+			t.Errorf("Kind(%s) = %q, %v; want %q", c.agent, got, err, c.want)
+		}
+	}
+	if err := SaveOAuth(d, "d", OAuth{Access: "0123456789abcdefg", Refresh: "0123456789abcdefh"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Kind(d, "d"); err != nil || got != KindOAuth {
+		t.Errorf("Kind(oauth) = %q, %v", got, err)
+	}
+	if _, err := Kind(d, "missing"); err == nil {
+		t.Error("Kind of a missing login succeeded")
+	}
+}

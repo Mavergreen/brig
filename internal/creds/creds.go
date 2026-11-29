@@ -375,3 +375,27 @@ func write(d paths.Dirs, agent string, b []byte) error {
 	}
 	return nil
 }
+
+// The kinds of login a file can hold. OAuth files carry "type": "oauth";
+// a static secret is plain text, so its kind is read from its shape.
+const (
+	KindOAuth  = "oauth"  // an OAuth login with a refresh token
+	KindToken  = "token"  // a subscription token from claude setup-token (sk-ant-oat...)
+	KindAPIKey = "apikey" // a provider API key (anything else)
+)
+
+// Kind says which kind of login agent holds, so a run can pick the
+// matching preset variant.
+func Kind(d paths.Dirs, agent string) (string, error) {
+	b, err := read(d, agent)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case isOAuth(b):
+		return KindOAuth, nil
+	case bytes.HasPrefix(b, []byte("sk-ant-oat")):
+		return KindToken, nil
+	}
+	return KindAPIKey, nil
+}
