@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -36,12 +37,14 @@ var accountWords = map[string]string{
 }
 
 // pickLogin takes the first of p's ways of signing in (subscription
-// first) whose saved login is of its kind (R27). Without one it refuses,
-// naming the brig login command to run (R30): `brig login <preset>` when
-// the preset takes one login, else each account's.
-func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
+// first) whose saved login is of its kind and of its account's shape. A
+// saved login it passes over for its shape is said, with its fix; when
+// none is left, that is the refusal. Without any it refuses, naming the
+// brig login command to run for each account the preset takes.
+func pickLogin(d paths.Dirs, p preset.Preset, say func(string, ...any)) (*login, error) {
 	kinds := map[string]string{} // key: the saved login's kind, "" for none
 	var keys []string
+	var bad []error // saved logins passed over for their shape
 	for _, a := range p.Auth {
 		k, seen := kinds[a.Key]
 		if !seen {
@@ -50,13 +53,15 @@ func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
 				if k, err = creds.Kind(d, a.Key); err != nil {
 					return nil, err
 				}
-				if err := checkSaved(d, p, a.Key, k); err != nil {
-					return nil, err
-				}
 			}
 			kinds[a.Key] = k
 		}
 		if k != a.Kind {
+			continue
+		}
+		if err := checkSaved(d, a.Key, k); err != nil {
+			bad = append(bad, err)
+			kinds[a.Key] = "" // nor for another way of signing in
 			continue
 		}
 		l := &login{v: a}
@@ -69,7 +74,13 @@ func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
 		if err != nil {
 			return nil, err
 		}
+		for _, err := range bad {
+			say("passing over a login: %v", err)
+		}
 		return l, nil
+	}
+	if len(bad) > 0 {
+		return nil, bad[0]
 	}
 	for _, k := range keys {
 		if kinds[k] != "" {
@@ -78,7 +89,7 @@ func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
 		}
 	}
 	if len(keys) == 1 {
-		return nil, fmt.Errorf("%s has no login on this host; run brig login %s", p.Name, p.Name)
+		return nil, fmt.Errorf("%s has no login on this host; run brig login %s", p.Name, keys[0])
 	}
 	cmds := make([]string, len(keys))
 	for i, k := range keys {
@@ -89,9 +100,8 @@ func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
 
 // checkSaved refuses a saved token or key not of its account's shape, so
 // a mangled paste is never sent as whatever kind its first
-// bytes suggest. The fix is brig login <preset> when the preset takes
-// one login, else the account's.
-func checkSaved(d paths.Dirs, p preset.Preset, key, kind string) error {
+// bytes suggest. The fix is brig login for the account.
+func checkSaved(d paths.Dirs, key, kind string) error {
 	if kind == creds.KindOAuth {
 		return nil
 	}
@@ -100,23 +110,9 @@ func checkSaved(d paths.Dirs, p preset.Preset, key, kind string) error {
 		return err
 	}
 	if err := creds.CheckLogin(key, v); err != nil {
-		fix := key
-		if single(p) {
-			fix = p.Name
-		}
-		return fmt.Errorf("the saved %s login %v; run brig login %s again", key, err, fix)
+		return fmt.Errorf("the saved %s login %v; run brig login %s again", key, err, key)
 	}
 	return nil
-}
-
-// single says whether every way p signs in uses one login.
-func single(p preset.Preset) bool {
-	for _, a := range p.Auth {
-		if a.Key != p.Auth[0].Key {
-			return false
-		}
-	}
-	return true
 }
 
 // farFuture is a placeholder JWT's expiry: never, for the session.
@@ -281,13 +277,18 @@ func (f *fanout) remove(w io.Writer) {
 	}
 }
 
+// Write writes b to every log, so one failing doesn't keep it from the
+// others, and returns what failed.
 func (f *fanout) Write(b []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var errs []error
 	for _, w := range f.ws {
-		w.Write(b)
+		if _, err := w.Write(b); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return len(b), nil
+	return len(b), errors.Join(errs...)
 }
 
 // sharedSource is a shared OAuthSource without its Close, so one

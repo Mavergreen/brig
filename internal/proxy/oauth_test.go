@@ -65,25 +65,38 @@ func credsDirs(t *testing.T) paths.Dirs {
 func newSource(t *testing.T, d paths.Dirs, tokenURL string, tr http.RoundTripper, exp time.Time, log io.Writer) *OAuthSource {
 	t.Helper()
 	cur := creds.OAuth{Access: oldAT, Refresh: oldRT, IDToken: oldID, Expires: exp}
-	if err := creds.SaveOAuth(d, "codex", cur); err != nil {
+	if err := creds.SaveOAuth(d, "chatgpt", cur); err != nil {
 		t.Fatal(err)
 	}
 	src, err := NewOAuthSource(OAuthConfig{
-		Name:     "codex",
+		Name:     "chatgpt",
 		TokenURL: tokenURL,
 		ClientID: clientID,
 		Client:   &http.Client{Transport: tr},
 		Update: func(ctx context.Context, f func(creds.OAuth) (creds.OAuth, bool, error)) (creds.OAuth, error) {
-			return creds.UpdateOAuth(ctx, d, "codex", f)
+			return creds.UpdateOAuth(ctx, d, "chatgpt", f)
 		},
 		Log:  log,
-		Load: func() (creds.OAuth, error) { return creds.LoadOAuth(d, "codex") },
+		Load: func() (creds.OAuth, error) { return creds.LoadOAuth(d, "chatgpt") },
 	}, cur)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(src.bg.Wait) // before the creds dir goes
+	t.Cleanup(func() { settle(src) }) // before the creds dir goes
 	return src
+}
+
+// settle waits until src has no refresh in progress.
+func settle(src *OAuthSource) {
+	for {
+		src.mu.Lock()
+		ch := src.inflight
+		src.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		<-ch
+	}
 }
 
 func codexConfig(apiURL string, tr http.RoundTripper, src Source) Config {
@@ -110,14 +123,14 @@ func TestRefreshOnExpiry(t *testing.T) {
 	if r, _ := apiSeen.last(); r.Header.Get("Authorization") != "Bearer "+oldAT {
 		t.Errorf("upstream saw %q, want the still-valid token", r.Header.Get("Authorization"))
 	}
-	src.bg.Wait()
+	settle(src)
 	if calls.Load() != 1 {
 		t.Errorf("%d refreshes, want 1", calls.Load())
 	}
 	if r, _ := tokSeen.last(); r.Header.Get("Content-Type") != "application/json" {
 		t.Errorf("refresh Content-Type %q", r.Header.Get("Content-Type"))
 	}
-	saved, err := creds.LoadOAuth(d, "codex")
+	saved, err := creds.LoadOAuth(d, "chatgpt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +165,7 @@ func TestRefreshExpiryFromJWT(t *testing.T) {
 	if err != nil || v != jwtAT {
 		t.Fatalf("Value = %q, %v", v, err)
 	}
-	saved, err := creds.LoadOAuth(d, "codex")
+	saved, err := creds.LoadOAuth(d, "chatgpt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +197,7 @@ func TestRefreshAfter401(t *testing.T) {
 	if apiSeen.n() != 2 || calls.Load() != 1 {
 		t.Fatalf("upstream saw %d requests and %d refreshes, want 2 and 1", apiSeen.n(), calls.Load())
 	}
-	if saved, err := creds.LoadOAuth(d, "codex"); err != nil || saved.Access != newAT || !saved.Expires.IsZero() {
+	if saved, err := creds.LoadOAuth(d, "chatgpt"); err != nil || saved.Access != newAT || !saved.Expires.IsZero() {
 		t.Fatalf("creds file %+v %v", saved, err)
 	}
 	noSecrets(t, "response", out, allReal...)
@@ -218,15 +231,15 @@ func TestRefreshFailureShowsNoSecret(t *testing.T) {
 	h, _ := serve(t, c)
 	resp := do(t, guest(h), "GET", "http://10.0.2.100/codex/x", nil, "Authorization", "Bearer "+codexPH)
 	out := dump(t, resp)
-	if resp.StatusCode != 502 || !strings.Contains(out, "brig login codex") {
-		t.Fatalf("status %d, want 502 naming brig login codex:\n%s", resp.StatusCode, out)
+	if resp.StatusCode != 502 || !strings.Contains(out, "brig login chatgpt") {
+		t.Fatalf("status %d, want 502 naming brig login chatgpt:\n%s", resp.StatusCode, out)
 	}
 	if apiSeen.n() != 0 {
 		t.Fatal("an expired token went upstream")
 	}
 	noSecrets(t, "response", out, allReal...)
 	noSecrets(t, "log", log.String(), allReal...)
-	if saved, _ := creds.LoadOAuth(d, "codex"); saved.Access != oldAT {
+	if saved, _ := creds.LoadOAuth(d, "chatgpt"); saved.Access != oldAT {
 		t.Fatal("a failed refresh changed the creds file")
 	}
 }
@@ -389,7 +402,7 @@ func TestTwoProcessesShareOneLogin(t *testing.T) {
 	}
 	// After a 401 too: b's stale value is a's old one; it adopts the file.
 	c := newSource(t, d, srv.URL, srv.Client().Transport, time.Time{}, nil)
-	if err := creds.SaveOAuth(d, "codex", creds.OAuth{Access: newAT, Refresh: newRT}); err != nil {
+	if err := creds.SaveOAuth(d, "chatgpt", creds.OAuth{Access: newAT, Refresh: newRT}); err != nil {
 		t.Fatal(err)
 	}
 	if v, ok, err := c.Refresh(t.Context(), oldAT); err != nil || !ok || v != newAT || calls.Load() != 1 {
@@ -450,10 +463,10 @@ func mustReq(method, url string, hdr ...string) *http.Request {
 }
 
 func TestShortTokensRefused(t *testing.T) {
-	if _, err := NewOAuthSource(OAuthConfig{Name: "codex", TokenURL: "https://a.example/t", ClientID: "c"}, creds.OAuth{Access: "short", Refresh: oldRT}); err == nil {
+	if _, err := NewOAuthSource(OAuthConfig{Name: "chatgpt", TokenURL: "https://a.example/t", ClientID: "c"}, creds.OAuth{Access: "short", Refresh: oldRT}); err == nil {
 		t.Error("a short access token was accepted")
 	}
-	if _, err := NewOAuthSource(OAuthConfig{Name: "codex", TokenURL: "https://a.example/t", ClientID: "c"}, creds.OAuth{Access: oldAT, Refresh: "short"}); err == nil {
+	if _, err := NewOAuthSource(OAuthConfig{Name: "chatgpt", TokenURL: "https://a.example/t", ClientID: "c"}, creds.OAuth{Access: oldAT, Refresh: "short"}); err == nil {
 		t.Error("a short refresh token was accepted")
 	}
 	d := credsDirs(t)
@@ -464,7 +477,7 @@ func TestShortTokensRefused(t *testing.T) {
 	if v, err := src.Value(t.Context()); err == nil {
 		t.Fatalf("a refresh answering a 3-byte access token was used: %q", v)
 	}
-	if saved, _ := creds.LoadOAuth(d, "codex"); saved.Access != oldAT {
+	if saved, _ := creds.LoadOAuth(d, "chatgpt"); saved.Access != oldAT {
 		t.Fatal("the short token was saved")
 	}
 }
@@ -476,7 +489,7 @@ func TestRefreshLockWaitBounded(t *testing.T) {
 	d := credsDirs(t)
 	tokURL, calls, tokTr, _ := tokenServer(t, 3600)
 	src := newSource(t, d, tokURL, tokTr, time.Now().Add(-time.Minute), nil) // expired
-	lf, err := os.OpenFile(creds.Path(d, "codex")+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	lf, err := os.OpenFile(creds.Path(d, "chatgpt")+".lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +545,7 @@ func TestExpiredRereadsSavedLogin(t *testing.T) {
 	if _, err := src.Value(t.Context()); err == nil || !strings.Contains(err.Error(), "brig login") {
 		t.Fatalf("inside the gap with nothing new saved: %v", err)
 	}
-	if err := creds.SaveOAuth(d, "codex", creds.OAuth{Access: newAT, Refresh: newRT, Expires: time.Now().Add(time.Hour)}); err != nil {
+	if err := creds.SaveOAuth(d, "chatgpt", creds.OAuth{Access: newAT, Refresh: newRT, Expires: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := src.Value(t.Context())
@@ -569,7 +582,7 @@ func TestNearExpiryNeverWaitsOnLock(t *testing.T) {
 	d := credsDirs(t)
 	tokURL, calls, tokTr, _ := tokenServer(t, 3600)
 	src := newSource(t, d, tokURL, tokTr, time.Now().Add(time.Minute), nil) // inside the skew, valid
-	lf, err := os.OpenFile(creds.Path(d, "codex")+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	lf, err := os.OpenFile(creds.Path(d, "chatgpt")+".lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,7 +607,7 @@ func TestNearExpiryNeverWaitsOnLock(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("%d refreshes, want 1", calls.Load())
 	}
-	if saved, _ := creds.LoadOAuth(d, "codex"); saved.Access != newAT {
+	if saved, _ := creds.LoadOAuth(d, "chatgpt"); saved.Access != newAT {
 		t.Fatal("the background refresh was not saved")
 	}
 }
@@ -606,13 +619,13 @@ func TestReloadIgnoresRotatedAwayLogin(t *testing.T) {
 	d := credsDirs(t)
 	tokURL, calls, tokTr, _ := tokenServer(t, 3600)   // accepts only oldRT
 	cur := creds.OAuth{Access: oldAT, Refresh: oldRT} // expiry unknown
-	if err := creds.SaveOAuth(d, "codex", cur); err != nil {
+	if err := creds.SaveOAuth(d, "chatgpt", cur); err != nil {
 		t.Fatal(err)
 	}
 	src, err := NewOAuthSource(OAuthConfig{
-		Name: "codex", TokenURL: tokURL, ClientID: clientID, Client: &http.Client{Transport: tokTr},
+		Name: "chatgpt", TokenURL: tokURL, ClientID: clientID, Client: &http.Client{Transport: tokTr},
 		// no Update: the rotation is never saved, as after a failed save
-		Load: func() (creds.OAuth, error) { return creds.LoadOAuth(d, "codex") },
+		Load: func() (creds.OAuth, error) { return creds.LoadOAuth(d, "chatgpt") },
 	}, cur)
 	if err != nil {
 		t.Fatal(err)
@@ -641,13 +654,13 @@ func TestUpdateIgnoresRotatedAwayLogin(t *testing.T) {
 	d := credsDirs(t)
 	tokURL, _, tokTr, tokSeen := tokenServer(t, 0) // accepts only oldRT
 	cur := creds.OAuth{Access: oldAT, Refresh: oldRT}
-	if err := creds.SaveOAuth(d, "codex", cur); err != nil {
+	if err := creds.SaveOAuth(d, "chatgpt", cur); err != nil {
 		t.Fatal(err)
 	}
 	src, err := NewOAuthSource(OAuthConfig{
-		Name: "codex", TokenURL: tokURL, ClientID: clientID, Client: &http.Client{Transport: tokTr},
+		Name: "chatgpt", TokenURL: tokURL, ClientID: clientID, Client: &http.Client{Transport: tokTr},
 		Update: func(ctx context.Context, f func(creds.OAuth) (creds.OAuth, bool, error)) (creds.OAuth, error) {
-			saved, err := creds.LoadOAuth(d, "codex")
+			saved, err := creds.LoadOAuth(d, "chatgpt")
 			if err != nil {
 				return creds.OAuth{}, err
 			}
@@ -660,7 +673,7 @@ func TestUpdateIgnoresRotatedAwayLogin(t *testing.T) {
 			}
 			return next, nil
 		},
-		Load: func() (creds.OAuth, error) { return creds.LoadOAuth(d, "codex") },
+		Load: func() (creds.OAuth, error) { return creds.LoadOAuth(d, "chatgpt") },
 	}, cur)
 	if err != nil {
 		t.Fatal(err)
@@ -702,7 +715,7 @@ func TestRefreshExpiredForeground(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Errorf("%d refreshes, want 1", calls.Load())
 	}
-	if saved, err := creds.LoadOAuth(d, "codex"); err != nil || saved.Access != newAT || saved.Refresh != newRT {
+	if saved, err := creds.LoadOAuth(d, "chatgpt"); err != nil || saved.Access != newAT || saved.Refresh != newRT {
 		t.Errorf("creds file %+v %v, want the new tokens", saved, err)
 	}
 	noSecrets(t, "response", out, allReal...)
@@ -742,7 +755,7 @@ func TestCloseDrainsBackgroundRefresh(t *testing.T) {
 	if err := src.Close(t.Context()); err != nil {
 		t.Fatalf("Close = %v", err)
 	}
-	if saved, _ := creds.LoadOAuth(d, "codex"); saved.Access != newAT {
+	if saved, _ := creds.LoadOAuth(d, "chatgpt"); saved.Access != newAT {
 		t.Fatal("Close returned before the refresh was saved")
 	}
 	// Closed: a near-expiry token is still served, with no new refresh.
@@ -758,6 +771,36 @@ func TestCloseDrainsBackgroundRefresh(t *testing.T) {
 	src.mu.Unlock()
 	if started {
 		t.Fatal("a closed source started a background refresh")
+	}
+}
+
+// Close waits for a foreground refresh too (an expired token, a request
+// waiting on it), so its rotation is saved before the process exits.
+func TestCloseDrainsForegroundRefresh(t *testing.T) {
+	d := credsDirs(t)
+	tokURL, tokTr, arrived, release := blockingTokenServer(t)
+	src := newSource(t, d, tokURL, tokTr, time.Now().Add(-time.Minute), nil) // expired
+	t.Cleanup(release)
+	got := make(chan string, 1)
+	go func() {
+		v, _ := src.Value(context.Background())
+		got <- v
+	}()
+	<-arrived
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := src.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close during a foreground refresh = %v; want the ctx's deadline", err)
+	}
+	release()
+	if err := src.Close(t.Context()); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	if saved, _ := creds.LoadOAuth(d, "chatgpt"); saved.Access != newAT {
+		t.Fatal("Close returned before the refresh was saved")
+	}
+	if v := <-got; v != newAT {
+		t.Fatalf("Value = %q", v)
 	}
 }
 
@@ -788,7 +831,7 @@ func TestStopDrainsBackgroundRefresh(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if saved, _ := creds.LoadOAuth(d, "codex"); saved.Access != newAT {
+	if saved, _ := creds.LoadOAuth(d, "chatgpt"); saved.Access != newAT {
 		t.Fatal("stop returned before the refresh was saved")
 	}
 }

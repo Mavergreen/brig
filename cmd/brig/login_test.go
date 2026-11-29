@@ -35,7 +35,7 @@ var (
 func TestLoginRefusesTheWrongShape(t *testing.T) {
 	for _, c := range []struct{ account, in, want string }{
 		{"anthropic", fakeTok[:93] + "\r\n", "looks truncated: 93 characters"},
-		{"claude", "\x1b[200~" + fakeTok + "\x1b[201~\n", "control character"},
+		{"anthropic", "\x1b[200~" + fakeTok + "\x1b[201~\n", "control character"},
 		{"anthropic", fakeKey, "sk-ant-api03-"},
 		{"openai", fakeTok[:12] + "x", "looks truncated"},
 	} {
@@ -140,54 +140,19 @@ func TestLoginUsage(t *testing.T) {
 	}
 }
 
-// A preset with one login stores under it.
-func TestLoginClaudeStoresUnderAnthropic(t *testing.T) {
-	d := tempDirs(t)
-	code, msg := doLogin(t, d, fakeTok, "claude")
-	if code != 0 || !strings.Contains(msg, "anthropic") {
-		t.Fatalf("exit %d: %q", code, msg)
-	}
-	if got, err := creds.Load(d, preset.KeyAnthropic); err != nil || got != fakeTok {
-		t.Fatalf("anthropic login = %q, %v", got, err)
-	}
-	if _, err := creds.Kind(d, "claude"); err == nil {
-		t.Fatal("a login was saved under the preset's name")
-	}
-}
-
-// A preset with more than one login refuses, in one line
-// naming each.
-func TestLoginAmbiguousPresetNamesItsLogins(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		keys []string
-	}{
-		{"codex", []string{"chatgpt", "openai"}},
-		{"pi", []string{"anthropic", "chatgpt", "openai"}},
-	} {
+// Only the three logins are names brig login takes: an agent's name, or
+// any other, is refused in one line naming them, and nothing is saved.
+func TestLoginRefusesAgentNames(t *testing.T) {
+	for _, name := range []string{"claude", "codex", "pi", "nobody"} {
 		d := tempDirs(t)
-		code, msg := doLogin(t, d, fakeTok, c.name)
-		if code != 2 || strings.Count(msg, "\n") != 1 {
-			t.Fatalf("%s: exit %d: %q", c.name, code, msg)
+		code, msg := doLogin(t, d, fakeTok, name)
+		if code != 2 || strings.Count(msg, "\n") != 1 || !strings.Contains(msg, "anthropic, chatgpt or openai") {
+			t.Errorf("%s: exit %d: %q", name, code, msg)
 		}
-		for _, k := range c.keys {
-			if !strings.Contains(msg, "brig login "+k) {
-				t.Errorf("%s: %q doesn't name %s", c.name, msg, k)
-			}
+		for _, k := range append([]string{name}, loginKeys...) {
 			if _, err := creds.Kind(d, k); err == nil {
-				t.Errorf("%s: a %s login was saved", c.name, k)
+				t.Errorf("%s: a %s login was saved", name, k)
 			}
 		}
-		if _, err := creds.Kind(d, c.name); err == nil {
-			t.Fatalf("%s: a login was saved under the preset's name", c.name)
-		}
-	}
-}
-
-func TestLoginFallbackExplains(t *testing.T) {
-	p, _ := preset.Get("claude", "/Users/someone")
-	p.Mode = preset.Fallback
-	if k, msg := presetKey(p); k != "" || !strings.Contains(msg, "inside each session") {
-		t.Fatalf("key %q, advice %q", k, msg)
 	}
 }

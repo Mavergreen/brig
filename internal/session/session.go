@@ -253,7 +253,7 @@ func (s *session) run(ctx context.Context) (int, error) {
 	}
 	var l *login
 	if s.p.Mode == preset.Swap && len(s.p.Auth) > 0 {
-		if l, err = pickLogin(s.d, s.p); err != nil {
+		if l, err = pickLogin(s.d, s.p, s.say); err != nil {
 			return 1, err
 		}
 	}

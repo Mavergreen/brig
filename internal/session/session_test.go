@@ -455,8 +455,8 @@ func (e *env) noSecretInGuest(vs ...string) {
 func TestSessionRefusesMissingCreds(t *testing.T) {
 	e := newEnv(t)
 	_, err := e.run(e.options(e.claude()))
-	if err == nil || !strings.Contains(err.Error(), "brig login claude") {
-		t.Fatalf("Run: %v, want a refusal naming brig login claude", err)
+	if err == nil || !strings.Contains(err.Error(), "brig login anthropic") {
+		t.Fatalf("Run: %v, want a refusal naming brig login anthropic", err)
 	}
 	if len(e.b.specs) != 0 {
 		t.Error("a VM started without a login")
@@ -1408,13 +1408,34 @@ func TestSharedSourceLogOutlivesFirstSession(t *testing.T) {
 // A stored login of the wrong shape (a truncated paste, escape
 // codes) is refused at the start with the brig login fix, never sent as
 // whatever kind its first bytes suggest.
+// A misshapen login pi can't use doesn't block one it can: pi takes the
+// good one and says why it passed over the other.
+func TestMisshapenLoginDoesNotBlockAGoodOne(t *testing.T) {
+	e := newEnv(t)
+	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken[:93]); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(e.options(e.get("pi"))); err != nil {
+		t.Fatalf("pi refused with a good openai login: %v", err)
+	}
+	if r := e.proxyCfgs[0].Routes[0]; r.Prefix != "/openai/" {
+		t.Errorf("route %s, want /openai/", r.Prefix)
+	}
+	if out := e.out.String(); !strings.Contains(out, "looks truncated") || !strings.Contains(out, "brig login anthropic") {
+		t.Errorf("no note on the passed-over login:\n%s", out)
+	}
+}
+
 func TestSessionRefusesAMisshapenLogin(t *testing.T) {
 	e := newEnv(t)
 	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken[:93]); err != nil {
 		t.Fatal(err)
 	}
 	_, err := e.run(e.options(e.claude()))
-	if err == nil || !strings.Contains(err.Error(), "looks truncated: 93 characters") || !strings.Contains(err.Error(), "brig login claude") {
+	if err == nil || !strings.Contains(err.Error(), "looks truncated: 93 characters") || !strings.Contains(err.Error(), "brig login anthropic") {
 		t.Fatalf("Run: %v", err)
 	}
 	if strings.Contains(err.Error(), "REALSECRET") {
@@ -1468,5 +1489,25 @@ func TestGUIAlwaysColdBoots(t *testing.T) {
 	}
 	if sv := e.b.specs[0].Saved; sv != nil {
 		t.Errorf("--gui offered the saved state %+v", sv)
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// A shared source's log reaches every session's log even when one of
+// them fails, and the failure is reported, not dropped.
+func TestFanoutReportsAFailedLog(t *testing.T) {
+	var good bytes.Buffer
+	f := &fanout{}
+	f.add(failWriter{})
+	f.add(&good)
+	n, err := f.Write([]byte("refreshed\n"))
+	if good.String() != "refreshed\n" || n != len("refreshed\n") {
+		t.Errorf("the good log got %q (n %d)", good.String(), n)
+	}
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Errorf("err = %v", err)
 	}
 }

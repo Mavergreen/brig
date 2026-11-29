@@ -57,7 +57,7 @@ func (s static) Secrets() []string { return []string{string(s)} }
 
 // OAuthConfig says how to refresh an OAuth login on the host.
 type OAuthConfig struct {
-	Name     string // the agent, for messages: "run brig login <Name>"
+	Name     string // the login (account) refreshed, for messages: "run brig login <Name>"
 	TokenURL string // e.g. OpenAITokenURL
 	ClientID string // e.g. CodexClientID
 	// Skew is how long before expiry the access token is refreshed;
@@ -122,9 +122,7 @@ type OAuthSource struct {
 	// is never taken back.
 	rotated []string
 
-	// bg counts background refreshes, started while the access token is
-	// near expiry but still valid. closed stops new ones (Close).
-	bg     sync.WaitGroup
+	// closed stops new background refreshes (Close).
 	closed bool
 
 	// secrets is cur's and past's values, replaced after each change, so
@@ -213,7 +211,6 @@ func (s *OAuthSource) Value(ctx context.Context) (string, error) {
 		if s.now().Before(cur.Expires) {
 			if !s.closed && s.inflight == nil && s.now().Sub(s.lastAttempt) >= minRefreshGap {
 				ch := s.begin()
-				s.bg.Add(1)
 				go s.background(context.WithoutCancel(ctx), ch, cur)
 			}
 			s.mu.Unlock()
@@ -251,7 +248,6 @@ func (s *OAuthSource) Value(ctx context.Context) (string, error) {
 // background refreshes a near-expiry token no request is waiting for.
 // ctx carries no cancellation, so the lock wait is bounded by its cap.
 func (s *OAuthSource) background(ctx context.Context, ch chan struct{}, cur creds.OAuth) {
-	defer s.bg.Done()
 	got, err := s.run(ctx, cur, s.nearExpiry)
 	s.finish(ch, got, err)
 	if err != nil {
@@ -259,22 +255,28 @@ func (s *OAuthSource) background(ctx context.Context, ch chan struct{}, cur cred
 	}
 }
 
-// Close waits for a background refresh in progress until ctx ends, so a
-// refresh token the endpoint has rotated is saved before the process
-// exits; afterwards the source starts no more background refreshes (an
-// expired token is still refreshed in the foreground). The proxy's stop
-// calls it for every route's source. It is safe to call more than once.
+// Close waits for the refresh in progress, background or foreground,
+// until ctx ends, so a refresh token the endpoint has rotated is saved
+// before the process exits; afterwards the source starts no more
+// background refreshes (an expired token is still refreshed in the
+// foreground). The proxy's stop calls it for every route's source. It is
+// safe to call more than once.
 func (s *OAuthSource) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
-	done := make(chan struct{})
-	go func() { s.bg.Wait(); close(done) }()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("proxy: the %s login's background refresh is still running: %w", s.c.Name, ctx.Err())
+	for {
+		s.mu.Lock()
+		ch := s.inflight // one refresh at a time: begin and finish bracket each
+		s.mu.Unlock()
+		if ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return fmt.Errorf("proxy: the %s login's refresh is still running: %w", s.c.Name, ctx.Err())
+		}
 	}
 }
 

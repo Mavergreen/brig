@@ -15,7 +15,7 @@ type loginShape struct {
 	expect   string // the usual length, for a refusal
 }
 
-// loginShapes are the accounts brig knows the shape of (R36). A real
+// loginShapes are the accounts brig knows the shape of. A real
 // `claude setup-token` token and an Anthropic API key are both 108
 // characters (sk-ant-oat01- or sk-ant-api03-, then 95); the range leaves
 // room for either to grow. OpenAI keys are sk-, sk-proj- or sk-svcacct-

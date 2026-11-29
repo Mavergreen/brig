@@ -22,55 +22,55 @@ func testDirs(t *testing.T) paths.Dirs {
 	return paths.Dirs{Config: filepath.Join(root, "config"), State: filepath.Join(root, "state"), Data: filepath.Join(root, "data")}
 }
 
-func wantLoginHint(t *testing.T, err error, agent string) {
+func wantLoginHint(t *testing.T, err error, account string) {
 	t.Helper()
 	if err == nil {
 		t.Fatal("Load succeeded, want a refusal")
 	}
-	if !strings.Contains(err.Error(), "brig login "+agent) {
-		t.Fatalf("error %q does not name brig login %s", err, agent)
+	if !strings.Contains(err.Error(), "brig login "+account) {
+		t.Fatalf("error %q does not name brig login %s", err, account)
 	}
 }
 
 func TestCredsLoadRefusesMissingAndLoosePerms(t *testing.T) {
 	d := testDirs(t)
-	_, err := Load(d, "claude")
-	wantLoginHint(t, err, "claude")
+	_, err := Load(d, "anthropic")
+	wantLoginHint(t, err, "anthropic")
 
-	if err := Save(d, "claude", "sk-test-secret-0123456789\n"); err != nil {
+	if err := Save(d, "anthropic", "sk-test-secret-0123456789\n"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Load(d, "claude")
+	got, err := Load(d, "anthropic")
 	if err != nil || got != "sk-test-secret-0123456789" {
 		t.Fatalf("Load = %q, %v; want the saved secret", got, err)
 	}
-	fi, err := os.Stat(Path(d, "claude"))
+	fi, err := os.Stat(Path(d, "anthropic"))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("saved file mode %v (%v), want 0600", fi.Mode(), err)
 	}
-	if fi, err := os.Stat(filepath.Dir(Path(d, "claude"))); err != nil || fi.Mode().Perm() != 0o700 {
+	if fi, err := os.Stat(filepath.Dir(Path(d, "anthropic"))); err != nil || fi.Mode().Perm() != 0o700 {
 		t.Fatalf("creds dir mode %v (%v), want 0700", fi.Mode(), err)
 	}
 
 	for _, mode := range []os.FileMode{0o644, 0o640, 0o400, 0o700} {
-		if err := os.Chmod(Path(d, "claude"), mode); err != nil {
+		if err := os.Chmod(Path(d, "anthropic"), mode); err != nil {
 			t.Fatal(err)
 		}
-		_, err := Load(d, "claude")
-		wantLoginHint(t, err, "claude")
+		_, err := Load(d, "anthropic")
+		wantLoginHint(t, err, "anthropic")
 		if strings.Contains(err.Error(), "sk-test-secret-0123456789") {
 			t.Fatalf("error %q carries the secret", err)
 		}
 	}
 
-	if err := os.WriteFile(Path(d, "claude"), []byte(" \n"), 0o600); err != nil {
+	if err := os.WriteFile(Path(d, "anthropic"), []byte(" \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(Path(d, "claude"), 0o600); err != nil {
+	if err := os.Chmod(Path(d, "anthropic"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err = Load(d, "claude")
-	wantLoginHint(t, err, "claude")
+	_, err = Load(d, "anthropic")
+	wantLoginHint(t, err, "anthropic")
 }
 
 func TestCredsLoadRefusesSymlink(t *testing.T) {
@@ -106,23 +106,23 @@ func TestCredsRefuseBadAgentName(t *testing.T) {
 
 func TestCredsSaveRefusesEmpty(t *testing.T) {
 	d := testDirs(t)
-	if err := Save(d, "claude", " \n"); err == nil {
+	if err := Save(d, "anthropic", " \n"); err == nil {
 		t.Fatal("Save of an empty secret succeeded")
 	}
 }
 
 func TestCredsSaveTightensLooseFile(t *testing.T) {
 	d := testDirs(t)
-	if err := Save(d, "claude", "one-0123456789abcdef"); err != nil {
+	if err := Save(d, "anthropic", "one-0123456789abcdef"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(Path(d, "claude"), 0o644); err != nil {
+	if err := os.Chmod(Path(d, "anthropic"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Save(d, "claude", "two-0123456789abcdef"); err != nil {
+	if err := Save(d, "anthropic", "two-0123456789abcdef"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := Load(d, "claude"); err != nil || got != "two-0123456789abcdef" {
+	if got, err := Load(d, "anthropic"); err != nil || got != "two-0123456789abcdef" {
 		t.Fatalf("Load = %q, %v", got, err)
 	}
 }
@@ -150,11 +150,11 @@ func TestOAuthRoundTrip(t *testing.T) {
 		t.Fatal("Load of an OAuth file succeeded")
 	}
 	// And the other way round.
-	if err := Save(d, "claude", "sk-static-0123456789abcdef"); err != nil {
+	if err := Save(d, "anthropic", "sk-static-0123456789abcdef"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = LoadOAuth(d, "claude")
-	wantLoginHint(t, err, "claude")
+	_, err = LoadOAuth(d, "anthropic")
+	wantLoginHint(t, err, "anthropic")
 }
 
 func TestOAuthRefusesIncomplete(t *testing.T) {
@@ -195,21 +195,21 @@ func TestOAuthZeroExpiryOmitted(t *testing.T) {
 
 func TestCredsRefuseShortAndSpaced(t *testing.T) {
 	d := testDirs(t)
-	if err := Save(d, "claude", "short"); err == nil {
+	if err := Save(d, "anthropic", "short"); err == nil {
 		t.Error("Save of a 5-byte secret succeeded")
 	}
-	if err := Save(d, "claude", "abcdefgh ijklmnopqrs"); err == nil {
+	if err := Save(d, "anthropic", "abcdefgh ijklmnopqrs"); err == nil {
 		t.Error("Save of a secret with a space succeeded")
 	}
-	if err := os.MkdirAll(filepath.Dir(Path(d, "claude")), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(Path(d, "anthropic")), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, content := range []string{"short\n", "abcdefghij\nklmnopqrstu\n", "abcdefgh\tijklmnopqrs"} {
-		if err := os.WriteFile(Path(d, "claude"), []byte(content), 0o600); err != nil {
+		if err := os.WriteFile(Path(d, "anthropic"), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := Load(d, "claude")
-		wantLoginHint(t, err, "claude")
+		_, err := Load(d, "anthropic")
+		wantLoginHint(t, err, "anthropic")
 	}
 	if err := SaveOAuth(d, "codex", OAuth{Access: "short", Refresh: "rt-0123456789abcdef"}); err == nil {
 		t.Error("SaveOAuth of a short access token succeeded")
@@ -270,13 +270,13 @@ func TestUpdateOAuthSerialized(t *testing.T) {
 	}
 }
 
-// holdLock takes agent's flock as another process would.
-func holdLock(t *testing.T, d paths.Dirs, agent string) (release func()) {
+// holdLock takes account's flock as another process would.
+func holdLock(t *testing.T, d paths.Dirs, account string) (release func()) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(Path(d, agent)), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(Path(d, account)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.OpenFile(Path(d, agent)+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(Path(d, account)+".lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestLockWaitBounded(t *testing.T) {
 		t.Fatalf("with a 100 ms deadline: %v after %v", err, time.Since(start))
 	}
 	if !strings.Contains(err.Error(), "codex") {
-		t.Errorf("error %q does not name the agent", err)
+		t.Errorf("error %q does not name the account", err)
 	}
 
 	old := lockWait
@@ -348,16 +348,16 @@ func TestSaveOAuthTakesLock(t *testing.T) {
 
 func TestKind(t *testing.T) {
 	d := testDirs(t)
-	for _, c := range []struct{ agent, secret, want string }{
+	for _, c := range []struct{ account, secret, want string }{
 		{"a", "sk-ant-oat01-0123456789abcdef", KindToken},
 		{"b", "sk-ant-api03-0123456789abcdef", KindAPIKey},
 		{"c", "sk-proj-0123456789abcdef", KindAPIKey},
 	} {
-		if err := Save(d, c.agent, c.secret); err != nil {
+		if err := Save(d, c.account, c.secret); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := Kind(d, c.agent); err != nil || got != c.want {
-			t.Errorf("Kind(%s) = %q, %v; want %q", c.agent, got, err, c.want)
+		if got, err := Kind(d, c.account); err != nil || got != c.want {
+			t.Errorf("Kind(%s) = %q, %v; want %q", c.account, got, err, c.want)
 		}
 	}
 	if err := SaveOAuth(d, "d", OAuth{Access: "0123456789abcdefg", Refresh: "0123456789abcdefh"}); err != nil {

@@ -19,14 +19,13 @@ import (
 // The logins brig login stores: one per account (preset's Key*).
 var loginKeys = []string{preset.KeyAnthropic, preset.KeyChatGPT, preset.KeyOpenAI}
 
-const loginUsage = `usage: brig login <anthropic|chatgpt|openai|claude>
+const loginUsage = `usage: brig login <anthropic|chatgpt|openai>
 
   anthropic  a claude setup-token token (sk-ant-oat...) or an Anthropic API key
   chatgpt    a ChatGPT login as JSON, on stdin: brig login chatgpt < auth.json
   openai     an OpenAI API key
-  claude     the same as anthropic, the one login claude uses
 
-codex and pi take more than one login: store each you have by its account.
+claude uses anthropic; codex uses chatgpt or openai; pi uses any of them.
 
 The secret is read from stdin (not echoed at a terminal) and kept in
 ~/.config/brig/creds/, readable only by you. It never enters a VM.
@@ -51,18 +50,8 @@ func login(d paths.Dirs, args []string, in io.Reader, tty bool, stderr io.Writer
 	}
 	key := args[0]
 	if !slices.Contains(loginKeys, key) {
-		// Only the preset's logins matter here, not its guest paths.
-		p, ok := preset.Get(key, "")
-		if !ok {
-			fmt.Fprint(stderr, loginUsage)
-			return 2
-		}
-		k, advice := presetKey(p)
-		if k == "" {
-			fmt.Fprint(stderr, advice)
-			return 2
-		}
-		key = k
+		fmt.Fprintf(stderr, "brig login: unknown login %q: use anthropic, chatgpt or openai\n", key)
+		return 2
 	}
 	fail := func(err error) int {
 		fmt.Fprintln(stderr, "brig login:", err)
@@ -108,29 +97,6 @@ func login(d paths.Dirs, args []string, in io.Reader, tty bool, stderr io.Writer
 	}
 	fmt.Fprintf(stderr, "brig login: saved the %s login (%s)\n", key, kind)
 	return 0
-}
-
-// presetKey is the one login a preset uses, which `brig login <preset>`
-// stores; or, when there is not exactly one, "" and a line saying what
-// to do instead.
-func presetKey(p preset.Preset) (key, advice string) {
-	if p.Mode == preset.Fallback {
-		return "", "brig login: " + p.Name + " keeps no login on the host: you sign in inside each session.\n"
-	}
-	var keys []string
-	for _, a := range p.Auth {
-		if !slices.Contains(keys, a.Key) {
-			keys = append(keys, a.Key)
-		}
-	}
-	if len(keys) == 1 {
-		return keys[0], ""
-	}
-	cmds := make([]string, len(keys))
-	for i, k := range keys {
-		cmds[i] = "brig login " + k
-	}
-	return "", fmt.Sprintf("brig login: %s takes more than one login; store the one you have: %s\n", p.Name, strings.Join(cmds, " or "))
 }
 
 // parseOAuth reads brig's own OAuth JSON (creds' format) or codex's

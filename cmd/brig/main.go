@@ -9,7 +9,7 @@ import (
 const usage = `usage: brig <command> [args]
 
   brig setup                 build the prepared 10.9 image (once, and after an upgrade)
-  brig login <agent|login>   store a login on the host: claude, anthropic, chatgpt or openai
+  brig login <login>         store a login on the host: anthropic, chatgpt or openai
   brig teleport [--agent A] <id|--list>   copy a session into your real agent history
   brig [flags] claude [args...]   run Claude Code in a fresh VM on this folder
   brig [flags] codex [args...]    run Codex
