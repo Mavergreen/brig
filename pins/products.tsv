@@ -5,9 +5,9 @@
 # needs sdk109, which brig setup installs with longboat right after it). A changed row
 # makes the prepared image stale: brig says so and brig setup rebuilds it.
 name	repo	tag	asset	sha256
-packer-plugin-macosx	Mavergreen/packer-plugin-macosx	v0.20261105.14	packer-plugin-macosx_v0.20261105.14_x5.0_linux_amd64.zip	7bdcbd336447c325edf364daab7ed553d57a0bbe4c47310be2d905d827827a02
-packer-plugin-macosx-mavericks-template	Mavergreen/packer-plugin-macosx	v0.20261105.14	packer-plugin-macosx_v0.20261105.14_mavericks_template.zip	f578448d5f37391660f7ce9b8b5a692a3bcf1f479c96352b3b041d87bd4bdc20
-packer-plugin-macosx-mavericks-aquatransport-template	Mavergreen/packer-plugin-macosx	v0.20261105.14	packer-plugin-macosx_v0.20261105.14_mavericks-aquatransport_template.zip	e15a9db401649c40072a833d2e6d9a2c5bb4b28d68f1a36c7f40b918c148e80c
+packer-plugin-macosx	Mavergreen/packer-plugin-macosx	v0.20261105.15	packer-plugin-macosx_v0.20261105.15_x5.0_linux_amd64.zip	e7afdb155c3c516fd96d4484a0bc0d62677db451f5aad1403db24e29556c8d40
+packer-plugin-macosx-mavericks-template	Mavergreen/packer-plugin-macosx	v0.20261105.15	packer-plugin-macosx_v0.20261105.15_mavericks_template.zip	b2988ca6f92d78e6a2c1c124b7817c015348a3eedcf0ab14404d7d30c5df1a75
+packer-plugin-macosx-mavericks-aquatransport-template	Mavergreen/packer-plugin-macosx	v0.20261105.15	packer-plugin-macosx_v0.20261105.15_mavericks-aquatransport_template.zip	1aa6bfedc863cf4236efc5ad25bdb6df8c544af600992d24f0cd6f539b4cfa93
 avxemu	Mavergreen/avxemu	20261024.1	avxemu-20261024.1.pkg	f26befdfc4304b6e28d0f29a25d78d8c4d080c17a129768eea9e5b1d93137128
 recaulk	Mavergreen/recaulk	20261128.1	recaulk-20261128.1.pkg	a55190fc462f56efb0aa767c1b580751ddb1f99e736af7954179afbfb2388434
 libcxx22	Mavergreen/clang-22	22.1.8-mavericks.33	libcxx22-22.1.8-mavericks.33.pkg	a299b5f22163f75527363194aacd382c22fbe4575b7f04bf626de8a91ff262c2

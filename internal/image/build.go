@@ -127,7 +127,7 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 	if err := hostcheck.CheckSetup(lookPath); err != nil {
 		return err
 	}
-	if err := checkCachePath(d); err != nil {
+	if err := checkStatePath(d); err != nil {
 		return err
 	}
 	// The manifest goes last; an older one here is no longer true, nor
@@ -559,40 +559,23 @@ type packer struct {
 	rec string // a setup dir, where packer is recorded while it runs
 }
 
+// pluginPath is packer's plugin dir, brig's own.
+func (k *packer) pluginPath() string { return filepath.Join(k.d.Data, "packer", "plugins") }
+
 func (k *packer) env() []string {
 	root := filepath.Join(k.d.Data, "packer")
 	return append(os.Environ(),
-		"PACKER_PLUGIN_PATH="+filepath.Join(root, "plugins"),
+		"PACKER_PLUGIN_PATH="+k.pluginPath(),
 		"PACKER_CONFIG_DIR="+filepath.Join(root, "config"),
 		"PACKER_CACHE_DIR="+packerCache(k.d),
 		"CHECKPOINT_DISABLE=1",
 	)
 }
 
-// packerCache is the plugin's download and build cache. It is short on
-// purpose: the plugin builds OVMF under <cache>/guest-macosx/firmware-build,
-// and EDK II refuses that workspace past 64 bytes (MEASURED: the plugin's
-// mavericks-firmware data source says so and stops).
+// packerCache is the plugin's download and build cache. Its length is
+// free: when it is too long for EDK II's 64-byte workspace limit, the
+// plugin builds the firmware in a short per-user dir of its own instead.
 func packerCache(d paths.Dirs) string { return filepath.Join(d.Data, "pc") }
-
-// maxFirmwareWorkspace is that limit; firmwareWorkspace is the part the
-// plugin adds below the cache.
-const (
-	maxFirmwareWorkspace = 64
-	firmwareWorkspace    = "/guest-macosx/firmware-build"
-)
-
-// checkCachePath refuses a data dir too deep for the firmware build,
-// before anything is downloaded.
-func checkCachePath(d paths.Dirs) error {
-	if n := len(packerCache(d) + firmwareWorkspace); n > maxFirmwareWorkspace {
-		return &hostcheck.Refusal{
-			What: fmt.Sprintf("brig's data dir %s is too deep for packer-plugin-macosx's firmware build (%d bytes, max %d)", d.Data, n, maxFirmwareWorkspace),
-			Fix:  fmt.Sprintf("set XDG_DATA_HOME to a directory of at most %d bytes", maxFirmwareWorkspace-len(firmwareWorkspace)-len("/brig/pc")),
-		}
-	}
-	return nil
-}
 
 // run runs packer in dir in a process group of its own, which it leads.
 // packer re-execs itself and starts plugins, and the mavericks-firmware
@@ -639,7 +622,9 @@ func (k *packer) run(ctx context.Context, dir string, args ...string) error {
 }
 
 // installPlugin installs the pinned plugin binary into brig's plugin
-// dir, so packer init never fetches another macosx plugin.
+// dir, so packer init never fetches another macosx plugin, and removes
+// any other version first: the templates' ~> constraint would take the
+// newest installed one, not the pinned one.
 func (k *packer) installPlugin(ctx context.Context, zipPath, work string) error {
 	bin := filepath.Join(work, "plugin")
 	if err := os.RemoveAll(bin); err != nil {
@@ -660,6 +645,9 @@ func (k *packer) installPlugin(ctx context.Context, zipPath, work string) error 
 		return err
 	}
 	defer os.RemoveAll(bin)
+	if err := os.RemoveAll(filepath.Join(k.pluginPath(), "github.com", "mavergreen", "macosx")); err != nil {
+		return err
+	}
 	return k.run(ctx, work, "plugins", "install", "--path", exe, "github.com/mavergreen/macosx")
 }
 
@@ -907,6 +895,42 @@ func run(ctx context.Context, out io.Writer, name string, args ...string) error 
 	c.Stdout, c.Stderr = out, out
 	if err := c.Run(); err != nil {
 		return fmt.Errorf("image: %s: %w", name, err)
+	}
+	return nil
+}
+
+// sunPathMax is the room for a unix socket path, NUL included, on Linux.
+const sunPathMax = 108
+
+// stateSockets are the longest unix socket paths brig makes under the
+// state dir, relative to it: setup's proxy (os.MkdirTemp's suffix is at
+// most 10 digits) and each session's.
+func stateSockets() []string {
+	return []string{
+		filepath.Join("setup-4294967295", proxy.ConnectSocket),
+		filepath.Join(strings.TrimPrefix(paths.Session(paths.Dirs{State: "/"}, paths.NewSessionID()), "/"), proxy.ConnectSocket),
+	}
+}
+
+// maxStateDir is the longest state dir whose sockets all fit.
+func maxStateDir() int {
+	n := sunPathMax - 1
+	for _, s := range stateSockets() {
+		n = min(n, sunPathMax-1-len("/"+s))
+	}
+	return n
+}
+
+// checkStatePath refuses a state dir too deep for the unix sockets brig
+// makes under it, before anything is built: setup's proxy would
+// otherwise refuse it only after the image's packer builds, most of an
+// hour in.
+func checkStatePath(d paths.Dirs) error {
+	if max := maxStateDir(); len(d.State) > max {
+		return &hostcheck.Refusal{
+			What: fmt.Sprintf("brig's state dir %s is %d bytes, too deep for the sockets brig makes in it (max %d)", d.State, len(d.State), max),
+			Fix:  fmt.Sprintf("set XDG_STATE_HOME to a path of at most %d bytes (brig adds /brig, to make at most %d)", max-len("/brig"), max),
+		}
 	}
 	return nil
 }

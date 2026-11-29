@@ -214,13 +214,17 @@ func hasVar(args []string, kv string) bool {
 	return false
 }
 
-func TestCheckCachePath(t *testing.T) {
-	if err := checkCachePath(paths.Dirs{Data: "/home/u/.local/share/brig"}); err != nil {
-		t.Errorf("this host's data dir: %v", err)
+// A state dir too deep for setup's and the sessions' sockets is refused
+// before setup builds anything. The longest state dir that fits is 56
+// bytes, XDG_STATE_HOME/brig, so XDG_STATE_HOME may have 51.
+func TestCheckStatePath(t *testing.T) {
+	at := func(n int) paths.Dirs { return paths.Dirs{State: "/" + strings.Repeat("d", n-1)} }
+	if err := checkStatePath(at(56)); err != nil {
+		t.Errorf("56 bytes: %v", err)
 	}
-	long := paths.Dirs{Data: "/home/someone-with-a-long-name/.local/share/brig"}
-	if err := checkCachePath(long); err == nil {
-		t.Errorf("%s: accepted", long.Data)
+	err := checkStatePath(at(57))
+	if err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") || !strings.Contains(err.Error(), "max 56") || !strings.Contains(err.Error(), "at most 51 bytes") {
+		t.Errorf("57 bytes: %v", err)
 	}
 }
 
@@ -297,5 +301,39 @@ func TestSetupDirOnAFreshHost(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "brig.pid")); err != nil {
 		t.Error(err)
+	}
+}
+
+// Only the pinned plugin is left for packer to find: a newer one already
+// installed (a brig downgrade) would otherwise win the templates' ~>
+// constraint and build silently.
+func TestInstallPluginLeavesOnlyThePinnedOne(t *testing.T) {
+	d := testDirs(t)
+	bin := t.TempDir()
+	// A packer that installs as `packer plugins install --path` does.
+	os.WriteFile(filepath.Join(bin, "packer"), []byte(`#!/bin/sh
+[ "$1 $2 $3" = "plugins install --path" ] || exit 3
+dst="$PACKER_PLUGIN_PATH/github.com/mavergreen/macosx"
+mkdir -p "$dst" && cp "$4" "$dst/" && echo installed > "$dst/$(basename "$4")_SHA256SUM"
+`), 0o755)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	k := &packer{d: d, out: io.Discard}
+	dst := filepath.Join(d.Data, "packer", "plugins", "github.com", "mavergreen", "macosx")
+	os.MkdirAll(dst, 0o755)
+	newer := "packer-plugin-macosx_v0.20991231.1_x5.0_linux_amd64"
+	os.WriteFile(filepath.Join(dst, newer), []byte("newer"), 0o755)
+	os.WriteFile(filepath.Join(dst, newer+"_SHA256SUM"), []byte("x"), 0o644)
+	pinned := "packer-plugin-macosx_v0.20261105.15_x5.0_linux_amd64"
+	z := zipOf(t, map[string]string{pinned: "pinned"})
+	if err := k.installPlugin(context.Background(), z, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	ents, _ := os.ReadDir(dst)
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	if len(names) != 2 || names[0] != pinned || names[1] != pinned+"_SHA256SUM" {
+		t.Errorf("plugin dir holds %q, want the pinned plugin alone", names)
 	}
 }
