@@ -41,13 +41,12 @@ func (r Root) ReadWritable(name string) bool {
 
 const ignoreMSRs = "sys/module/kvm/parameters/ignore_msrs"
 
-// tools are the host programs brig runs, each with how to get it.
+// tools are the host programs a session runs, each with how to get it.
 var tools = []struct{ name, fix string }{
 	{"qemu-system-x86_64", "install QEMU (qemu-system-x86 on Debian and Ubuntu)"},
 	{"qemu-img", "install qemu-img (qemu-utils on Debian and Ubuntu)"},
 	{"ssh", "install the OpenSSH client"},
 	{"scp", "install the OpenSSH client"},
-	{"packer", "install Packer from https://developer.hashicorp.com/packer/install"},
 	{"socat", "install socat"},
 }
 
@@ -131,10 +130,11 @@ func isYes(v []byte) bool {
 	return s == "Y" || s == "1"
 }
 
-// setupTools are what brig setup needs beyond Check's: ssh-keygen for the
-// admin key, the plugin's prerequisites (packer-plugin-macosx's README)
+// setupTools are what brig setup needs beyond Check's: packer, ssh-keygen
+// for the admin key, the plugin's prerequisites (packer-plugin-macosx's README)
 // and mtools for the OpenCore image's fixed resolution.
 var setupTools = []struct{ name, fix string }{
+	{"packer", "install Packer from https://developer.hashicorp.com/packer/install"},
 	{"ssh-keygen", "install the OpenSSH client"},
 	{"dmg2img", "install dmg2img"},
 	{"mkfs.hfsplus", "install hfsprogs (Debian and Ubuntu), which has mkfs.hfsplus"},

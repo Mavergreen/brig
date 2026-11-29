@@ -1,5 +1,7 @@
 package image
 
+import "strings"
+
 // What provision runs in the build guest. Scripts run as root (through
 // the admin user's passwordless sudo) unless they say otherwise.
 
@@ -76,11 +78,39 @@ var toolChecks = []string{
 	"fd --version",
 }
 
-// prewarmHome holds what the agents' launchers downloaded and keep in a
+// PrewarmHome holds what the agents' launchers downloaded and keep in a
 // directory the session mounts its history over (codex's ~/.codex, pi's
 // ~/.pi/agent): each is moved here and linked back, so a session can
 // link it into the history mount too, and never download it again.
-func prewarmHome(name string) string { return GuestHome(name) + "/Library/brig-prewarm" }
+func PrewarmHome(name string) string { return GuestHome(name) + "/Library/brig-prewarm" }
+
+// Prewarmed are the pre-warmed downloads: Link, relative to the guest
+// user's home, is a symlink to PrewarmHome/Dir. A session whose history
+// mount covers Link makes the same link inside it.
+var Prewarmed = []struct{ Link, Dir string }{
+	{".codex/packages", "codex-packages"},
+	{".pi/agent/install", "pi-install"},
+}
+
+// ToolLinks are links an agent makes at first run, in a directory the
+// session mounts its history over, to the family's own tools: pi links
+// ~/.pi/agent/bin/fd and rg (measured: "pi: cannot link …; fd is not
+// wired" when it can't). The history export refuses a guest symlink to
+// an absolute path, so a session makes each on the host. Link is
+// relative to the guest user's home.
+var ToolLinks = []struct{ Link, Target string }{
+	{".pi/agent/bin/fd", "/usr/local/mavergreen/fd/bin/fd"},
+	{".pi/agent/bin/rg", "/usr/local/mavergreen/rg/bin/rg"},
+}
+
+// prewarmPairs is Prewarmed as offlineScript's "link:dir" words.
+func prewarmPairs() string {
+	w := make([]string, len(Prewarmed))
+	for i, p := range Prewarmed {
+		w[i] = p.Link + ":" + p.Dir
+	}
+	return strings.Join(w, " ")
+}
 
 // offlineScript keeps a session off the network for the agents' own
 // sake: it moves the pre-warmed downloads out of the history mounts'
@@ -90,10 +120,10 @@ func offlineScript(name string) string {
 	return `set -eu
 U=` + name + `
 H=` + GuestHome(name) + `
-K=` + prewarmHome(name) + `
+K=` + PrewarmHome(name) + `
 mkdir -p "$K"
 chown "$U":staff "$K"
-for pair in .codex/packages:codex-packages .pi/agent/install:pi-install; do
+for pair in ` + prewarmPairs() + `; do
   from="$H/${pair%%:*}"
   to="$K/${pair#*:}"
   if [ -d "$from" ] && [ ! -L "$from" ]; then

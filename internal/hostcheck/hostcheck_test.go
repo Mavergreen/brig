@@ -125,15 +125,20 @@ func TestHostCheckCPUInfoUnreadable(t *testing.T) {
 	}
 }
 
+// A session needs no packer; only brig setup does, before it downloads
+// anything.
 func TestHostCheckNoPacker(t *testing.T) {
-	r := refusal(t, Check(goodHost(t), toolsWithout("packer")))
+	if err := Check(goodHost(t), toolsWithout("packer")); err != nil {
+		t.Fatalf("a session refused without packer: %v", err)
+	}
+	r := refusal(t, CheckSetup(toolsWithout("packer")))
 	if !strings.Contains(r.What, "packer") {
 		t.Fatalf("What = %q, want it to name packer", r.What)
 	}
 }
 
 func TestHostCheckEveryTool(t *testing.T) {
-	for _, tool := range []string{"qemu-system-x86_64", "qemu-img", "ssh", "scp", "packer", "socat"} {
+	for _, tool := range []string{"qemu-system-x86_64", "qemu-img", "ssh", "scp", "socat"} {
 		r := refusal(t, Check(goodHost(t), toolsWithout(tool)))
 		if !strings.Contains(r.What, tool) {
 			t.Errorf("missing %s: What = %q, want it named", tool, r.What)

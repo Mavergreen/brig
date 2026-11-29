@@ -34,13 +34,14 @@ type Manifest struct {
 	Resolution string    `json:"resolution"`
 	AdminKey   string    `json:"admin_key"` // the public key the image authorizes for AdminUser
 	User       string    `json:"user"`      // the guest user, named after the host user
+	UID        int       `json:"uid"`       // the guest user's uid, which sessions present on the exports
 	Built      time.Time `json:"built"`
 }
 
-// NewManifest is the manifest for an image of p, for guest user user,
-// built now.
-func NewManifest(p []Pin, user string) Manifest {
-	return Manifest{Recipe: Recipe, PinsHash: PinsHash(p), Pins: p, Resolution: Resolution, User: user, Built: time.Now().UTC()}
+// NewManifest is the manifest for an image of p, for guest user user
+// with uid uid, built now.
+func NewManifest(p []Pin, user string, uid int) Manifest {
+	return Manifest{Recipe: Recipe, PinsHash: PinsHash(p), Pins: p, Resolution: Resolution, User: user, UID: uid, Built: time.Now().UTC()}
 }
 
 // adminPub is brig's admin public key, <Data>/keys/brigadmin.pub, or ""
@@ -120,19 +121,25 @@ func short(h string) string {
 
 // Current returns <Data>/images/<PinsHash>/prepared.qcow2 when that
 // directory's manifest names these pins, this Recipe, brig's admin key
-// (an image authorizes only the key it was built with) and this guest
-// user, and the image and the firmware it boots with are there;
-// otherwise a *Stale.
+// (an image authorizes only the key it was built with), this guest user
+// and the user's uid, and the image and the firmware it boots with are
+// there; otherwise a *Stale.
 func Current(d paths.Dirs, p []Pin, user string) (string, error) {
+	img, _, err := CurrentManifest(d, p, user)
+	return img, err
+}
+
+// CurrentManifest is Current with the image's manifest.
+func CurrentManifest(d paths.Dirs, p []Pin, user string) (string, Manifest, error) {
 	want := PinsHash(p)
 	dir := Dir(d, p)
 	img := filepath.Join(dir, PreparedName)
-	if m, err := readManifest(dir); err == nil && m.PinsHash == want && m.Recipe == Recipe && m.AdminKey == adminPub(d) && m.User == user {
+	if m, err := readManifest(dir); err == nil && m.PinsHash == want && m.Recipe == Recipe && m.AdminKey == adminPub(d) && m.User == user && m.UID > 0 {
 		if allFiles(dir, PreparedName, ovmfCode, ovmfVars, ocImage) {
-			return img, nil
+			return img, m, nil
 		}
 	}
-	return "", &Stale{Want: want, Have: newestOther(d, want)}
+	return "", Manifest{}, &Stale{Want: want, Have: newestOther(d, want)}
 }
 
 func allFiles(dir string, names ...string) bool {
@@ -171,3 +178,7 @@ func newestOther(d paths.Dirs, want string) string {
 	}
 	return have
 }
+
+// AdminKeyPath is brig's private key for the guest's admin user,
+// <Data>/keys/brigadmin, which brig setup makes.
+func AdminKeyPath(d paths.Dirs) string { return filepath.Join(d.Data, "keys", AdminUser) }

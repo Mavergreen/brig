@@ -21,7 +21,10 @@ var (
 )
 
 // fakeImage makes what a finished build leaves for pins p.
-const testUser = "someone"
+const (
+	testUser = "someone"
+	testUID  = 502
+)
 
 func fakeImage(t *testing.T, d paths.Dirs, p []Pin) string {
 	t.Helper()
@@ -35,7 +38,7 @@ func fakeImage(t *testing.T, d paths.Dirs, p []Pin) string {
 			t.Fatal(err)
 		}
 	}
-	m := NewManifest(p, testUser)
+	m := NewManifest(p, testUser, testUID)
 	m.AdminKey = adminPub(d)
 	if err := WriteManifest(dir, m); err != nil {
 		t.Fatal(err)
@@ -111,7 +114,7 @@ func TestCurrentRefusesAManifestOfOtherPins(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(dirB, PreparedName), []byte("qcow"), 0o644)
-	if err := WriteManifest(dirB, NewManifest(pinsA, testUser)); err != nil {
+	if err := WriteManifest(dirB, NewManifest(pinsA, testUser, testUID)); err != nil {
 		t.Fatal(err)
 	}
 	stale(t, func() error { _, err := Current(d, pinsB, testUser); return err }())
@@ -120,7 +123,7 @@ func TestCurrentRefusesAManifestOfOtherPins(t *testing.T) {
 func TestCurrentStaleWhenRecipeChanges(t *testing.T) {
 	d := testDirs(t)
 	fakeImage(t, d, pinsA)
-	m := NewManifest(pinsA, testUser)
+	m := NewManifest(pinsA, testUser, testUID)
 	m.Recipe = "older"
 	if err := WriteManifest(Dir(d, pinsA), m); err != nil {
 		t.Fatal(err)
@@ -167,4 +170,21 @@ func TestCurrentWantsTheFirmware(t *testing.T) {
 			t.Errorf("without %s: Current called it current", f)
 		}
 	}
+}
+
+// The manifest records the guest user's uid, which sessions present on
+// the exports; a manifest without one (older brig) is stale.
+func TestCurrentManifestCarriesTheUID(t *testing.T) {
+	d := testDirs(t)
+	want := fakeImage(t, d, pinsA)
+	img, m, err := CurrentManifest(d, pinsA, testUser)
+	if err != nil || img != want || m.UID != testUID || m.User != testUser {
+		t.Fatalf("CurrentManifest = %q, %+v, %v", img, m, err)
+	}
+	old := NewManifest(pinsA, testUser, 0)
+	old.AdminKey = adminPub(d)
+	if err := WriteManifest(Dir(d, pinsA), old); err != nil {
+		t.Fatal(err)
+	}
+	stale(t, func() error { _, err := Current(d, pinsA, testUser); return err }())
 }

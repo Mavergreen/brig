@@ -23,6 +23,7 @@ type fakeBackend struct {
 	dirAtStop  bool
 	sockAtStop bool
 	users      []string
+	uidOut     string // what id -u prints; "" means "502\n"
 }
 
 func (b *fakeBackend) Start(_ context.Context, s backend.SessionSpec) (backend.Session, error) {
@@ -37,6 +38,9 @@ func (s *fakeSession) Exec(_ context.Context, e backend.ExecSpec) (int, error) {
 	s.b.users = append(s.b.users, e.User)
 	if s.b.execs == s.b.failAt {
 		return 0, errors.New("exec failed")
+	}
+	if len(e.Argv) == 3 && e.Argv[0] == "id" && e.Stdout != nil {
+		io.WriteString(e.Stdout, s.b.uidOut)
 	}
 	return 0, nil
 }
@@ -54,8 +58,11 @@ func (s *fakeSession) Stop(context.Context) error {
 	return nil
 }
 
-func runProvision(t *testing.T, b *fakeBackend) (string, error) {
+func runProvision(t *testing.T, b *fakeBackend) (string, int, error) {
 	t.Helper()
+	if b.uidOut == "" {
+		b.uidOut = "502\n"
+	}
 	d := testDirs(t)
 	say := func(string, ...any) {}
 	return provision(context.Background(), b, d, "/nonexistent/disk", "/nonexistent/key", "someone",
@@ -67,7 +74,7 @@ func runProvision(t *testing.T, b *fakeBackend) (string, error) {
 func TestProvisionStopsBeforeItRemoves(t *testing.T) {
 	for failAt := 1; failAt <= 4; failAt++ {
 		b := &fakeBackend{failAt: failAt}
-		if _, err := runProvision(t, b); err == nil {
+		if _, _, err := runProvision(t, b); err == nil {
 			t.Fatalf("exec %d failing: provision succeeded", failAt)
 		}
 		if b.stops != 1 || !b.dirAtStop || !b.sockAtStop {
@@ -81,9 +88,12 @@ func TestProvisionStopsBeforeItRemoves(t *testing.T) {
 
 func TestProvisionKeepsTheOverlayOnSuccess(t *testing.T) {
 	b := &fakeBackend{}
-	overlay, err := runProvision(t, b)
+	overlay, uid, err := runProvision(t, b)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if uid != 502 {
+		t.Errorf("uid %d, want the 502 id -u printed", uid)
 	}
 	if b.stops != 1 || overlay != filepath.Join(b.spec.Dir, "overlay.qcow2") {
 		t.Fatalf("stops %d, overlay %s", b.stops, overlay)
@@ -141,5 +151,14 @@ func TestGuestScriptsFollowTheUser(t *testing.T) {
 	}
 	if !strings.Contains(offlineScript("someone"), "K=/Users/someone/Library/brig-prewarm\n") {
 		t.Error("prewarm dir")
+	}
+}
+
+// A uid provision can't read is a failed build, not a manifest without one.
+func TestProvisionRefusesAnUnreadableUID(t *testing.T) {
+	for _, out := range []string{"nope\n", "0\n", "-3\n"} {
+		if _, _, err := runProvision(t, &fakeBackend{uidOut: out}); err == nil {
+			t.Errorf("id -u printing %q: provision succeeded", out)
+		}
 	}
 }

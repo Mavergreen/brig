@@ -1,0 +1,1200 @@
+//go:build linux
+
+package session
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Mavergreen/brig/internal/backend"
+	"github.com/Mavergreen/brig/internal/creds"
+	"github.com/Mavergreen/brig/internal/image"
+	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/preset"
+	"github.com/Mavergreen/brig/internal/proxy"
+	"github.com/Mavergreen/brig/internal/workspace"
+)
+
+// No test here runs ssh, scp, sudo, QEMU or anything else on the host:
+// the backend is fake. The NFS servers and the proxy are brig's own, on
+// unix sockets in a temp session dir.
+
+const testUser = "someone"
+
+// testUID is the image's guest uid in these tests: not 502, so a
+// hard-coded uid shows.
+const testUID = 503
+
+// recorder is the order things happened in, shared by the hooks and
+// the fake backend.
+type recorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *recorder) add(e string) {
+	r.mu.Lock()
+	r.events = append(r.events, e)
+	r.mu.Unlock()
+}
+
+func (r *recorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.events)
+}
+
+// fakeBackend records each Start and what each session does.
+type fakeBackend struct {
+	rec *recorder
+
+	mu       sync.Mutex
+	specs    []backend.SessionSpec
+	execs    []backend.ExecSpec
+	stdins   []string
+	mounts   []string
+	stops    int
+	discards int
+
+	failMount bool
+	// onStop runs inside Stop (teardown), before it returns.
+	onStop func()
+	// agent runs in place of the session's command; nil exits 0.
+	agent func(ctx context.Context, e backend.ExecSpec) (int, error)
+	// admin answers the admin user's commands (the exit status check,
+	// sync); nil exits 0 with no output.
+	admin func(e backend.ExecSpec) (int, error)
+}
+
+func (b *fakeBackend) Start(_ context.Context, s backend.SessionSpec) (backend.Session, error) {
+	b.rec.add("start")
+	b.mu.Lock()
+	b.specs = append(b.specs, s)
+	b.mu.Unlock()
+	return &fakeSession{b: b, spec: s}, nil
+}
+
+type fakeSession struct {
+	b    *fakeBackend
+	spec backend.SessionSpec
+}
+
+func (s *fakeSession) Exec(ctx context.Context, e backend.ExecSpec) (int, error) {
+	var in string
+	if e.Stdin != nil && e.User != "" && e.Argv[0] == "/bin/sh" && e.Argv[1] == "-s" {
+		b, _ := io.ReadAll(e.Stdin)
+		in = string(b)
+	}
+	s.b.mu.Lock()
+	s.b.execs = append(s.b.execs, e)
+	s.b.stdins = append(s.b.stdins, in)
+	s.b.mu.Unlock()
+	switch {
+	case e.User == "":
+		s.b.rec.add("admin " + e.Argv[0])
+		if s.b.admin != nil {
+			return s.b.admin(e)
+		}
+		return 0, nil
+	case e.Argv[1] == "-s":
+		s.b.rec.add("files")
+		return 0, nil
+	}
+	s.b.rec.add("exec")
+	if s.b.agent != nil {
+		return s.b.agent(ctx, e)
+	}
+	return 0, nil
+}
+func (s *fakeSession) CopyIn(context.Context, string, string) error  { return nil }
+func (s *fakeSession) CopyOut(context.Context, string, string) error { return nil }
+func (s *fakeSession) Mount(_ context.Context, ip, path string) error {
+	s.b.rec.add("mount " + ip)
+	s.b.mu.Lock()
+	s.b.mounts = append(s.b.mounts, ip+" "+path)
+	s.b.mu.Unlock()
+	if s.b.failMount {
+		return errors.New("mount failed")
+	}
+	return nil
+}
+func (s *fakeSession) ScreenAddr() string {
+	if s.spec.Screen {
+		return "127.0.0.1:5910"
+	}
+	return ""
+}
+func (s *fakeSession) Stop(context.Context) error {
+	if s.b.onStop != nil {
+		s.b.onStop()
+	}
+	s.b.rec.add("stop")
+	s.b.mu.Lock()
+	s.b.stops++
+	s.b.mu.Unlock()
+	return nil
+}
+func (s *fakeSession) Discard() error {
+	s.b.rec.add("discard")
+	s.b.mu.Lock()
+	s.b.discards++
+	s.b.mu.Unlock()
+	if !s.spec.Keep {
+		return os.RemoveAll(s.spec.Dir)
+	}
+	return nil
+}
+
+// agentExec is the last Exec as the guest user that is the session's
+// command (not the guest-files script).
+func (b *fakeBackend) agentExec(t *testing.T) backend.ExecSpec {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := len(b.execs) - 1; i >= 0; i-- {
+		if e := b.execs[i]; e.User != "" && e.Argv[1] != "-s" {
+			return e
+		}
+	}
+	t.Fatal("no session command ran")
+	return backend.ExecSpec{}
+}
+
+// filesScript is what the guest-files Exec was given on stdin.
+func (b *fakeBackend) filesScript(t *testing.T) string {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, e := range b.execs {
+		if e.User != "" && e.Argv[1] == "-s" {
+			return b.stdins[i]
+		}
+	}
+	t.Fatal("no guest-files script ran")
+	return ""
+}
+
+// env is a test's host: temp brig dirs and home, the fake backend, and
+// the hooks recording into rec.
+type env struct {
+	t      *testing.T
+	d      paths.Dirs
+	home   string
+	folder string
+	rec    *recorder
+	b      *fakeBackend
+	out    *syncBuffer
+
+	proxyCfgs []proxy.Config
+	stopped   []string // servers stopped, by socket base name
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// shortTemp is a temp dir with a path short enough for unix sockets.
+func shortTemp(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "brig-st-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	root := shortTemp(t)
+	e := &env{
+		t:      t,
+		d:      paths.Dirs{Config: filepath.Join(root, "c"), State: filepath.Join(root, "s"), Data: filepath.Join(root, "d")},
+		home:   filepath.Join(root, "h"),
+		folder: filepath.Join(root, "w", "proj"),
+		rec:    &recorder{},
+		out:    &syncBuffer{},
+	}
+	e.b = &fakeBackend{rec: e.rec}
+	for _, dir := range []string{e.home, e.folder} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := deps
+	t.Cleanup(func() { deps = saved })
+	var mu sync.Mutex
+	deps.hostCheck = func() error { e.rec.add("hostcheck"); return nil }
+	deps.image = func(d paths.Dirs, user string) (string, int, error) {
+		e.rec.add("image")
+		if user != testUser {
+			t.Errorf("image for user %q, want %q", user, testUser)
+		}
+		return filepath.Join(e.d.Data, "images", "x", image.PreparedName), testUID, nil
+	}
+	deps.serveFS = func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error) {
+		e.rec.add("serve " + filepath.Base(sock))
+		addr, stop, err := workspace.Serve(ctx, sock, root, p, o)
+		if err != nil {
+			return addr, stop, err
+		}
+		return addr, func() error {
+			mu.Lock()
+			e.stopped = append(e.stopped, filepath.Base(sock))
+			mu.Unlock()
+			return stop()
+		}, nil
+	}
+	deps.serveProxy = func(ctx context.Context, c proxy.Config, dir string) (string, string, func() error, error) {
+		e.rec.add("proxy")
+		mu.Lock()
+		e.proxyCfgs = append(e.proxyCfgs, c)
+		mu.Unlock()
+		h, cs, stop, err := proxy.Serve(ctx, c, dir)
+		if err != nil {
+			return h, cs, stop, err
+		}
+		return h, cs, func() error {
+			mu.Lock()
+			e.stopped = append(e.stopped, "proxy")
+			mu.Unlock()
+			return stop()
+		}, nil
+	}
+	return e
+}
+
+func (e *env) options(p preset.Preset, args ...string) Options {
+	return Options{Preset: p, Args: args, Folder: e.folder, User: testUser, Home: e.home}
+}
+
+func (e *env) claude() preset.Preset {
+	p, _ := preset.Get("claude", image.GuestHome(testUser))
+	return p
+}
+
+func (e *env) get(name string) preset.Preset {
+	p, ok := preset.Get(name, image.GuestHome(testUser))
+	if !ok {
+		e.t.Fatalf("no preset %s", name)
+	}
+	return p
+}
+
+func (e *env) run(o Options) (int, error) {
+	return Run(context.Background(), e.d, e.b, o, Stdio{In: strings.NewReader(""), Out: e.out, Err: e.out})
+}
+
+func (e *env) sessionDirs() []string {
+	ents, _ := os.ReadDir(filepath.Join(e.d.State, "sessions"))
+	var names []string
+	for _, x := range ents {
+		names = append(names, x.Name())
+	}
+	return names
+}
+
+const fakeToken = "sk-ant-oat01-REALSECRET-0123456789abcdef"
+
+func (e *env) saveClaudeToken() {
+	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestSessionOrder(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	deps.image = func(paths.Dirs, string) (string, int, error) {
+		e.rec.add("image")
+		if len(e.sessionDirs()) != 0 {
+			t.Error("a session dir exists before the image check")
+		}
+		return "/nonexistent/prepared.qcow2", testUID, nil
+	}
+	code, err := e.run(e.options(e.claude()))
+	if err != nil || code != 0 {
+		t.Fatalf("Run: %d, %v\n%s", code, err, e.out)
+	}
+	want := []string{"hostcheck", "image", "serve ws.sock", "serve history.sock", "proxy", "start",
+		"mount " + workspaceIP, "mount " + historyIP, "files", "exec",
+		"admin /bin/sync", "stop", "discard"}
+	if got := e.rec.list(); !slices.Equal(got, want) {
+		t.Errorf("order:\n got %v\nwant %v", got, want)
+	}
+	// Teardown runs in reverse: the VM, then the proxy, the history and
+	// the workspace servers.
+	if want := []string{"proxy", "history.sock", "ws.sock"}; !slices.Equal(e.stopped, want) {
+		t.Errorf("servers stopped %v, want %v", e.stopped, want)
+	}
+	if n := e.sessionDirs(); len(n) != 0 {
+		t.Errorf("session dirs left: %v", n)
+	}
+	s := e.b.specs[0]
+	if s.Image != "/nonexistent/prepared.qcow2" || s.AdminKey != image.AdminKeyPath(e.d) {
+		t.Errorf("spec image %q key %q", s.Image, s.AdminKey)
+	}
+	var fw []string
+	for _, f := range s.Forwards {
+		fw = append(fw, fmt.Sprintf("%s:%d %s", f.GuestIP, f.GuestPort, filepath.Base(f.HostAddr)))
+		if !strings.HasPrefix(f.HostAddr, s.Dir+"/") {
+			t.Errorf("forward %s is not a socket in the session dir %s", f.HostAddr, s.Dir)
+		}
+	}
+	wantFw := []string{"10.0.2.101:2049 ws.sock", "10.0.2.102:2049 history.sock", "10.0.2.100:80 proxy-http.sock", "10.0.2.100:3128 proxy-connect.sock"}
+	if !slices.Equal(fw, wantFw) {
+		t.Errorf("forwards %v, want %v", fw, wantFw)
+	}
+	work := "/Users/" + testUser + "/work/proj"
+	if want := []string{workspaceIP + " " + work, historyIP + " /Users/" + testUser + "/.claude"}; !slices.Equal(e.b.mounts, want) {
+		t.Errorf("mounts %v, want %v", e.b.mounts, want)
+	}
+	x := e.b.agentExec(t)
+	if x.User != testUser || x.TTY {
+		t.Errorf("exec user %q tty %v", x.User, x.TTY)
+	}
+	if !slices.Contains(x.Argv, work) {
+		t.Errorf("exec %q does not run in %s", x.Argv, work)
+	}
+	if x.Env["ANTHROPIC_BASE_URL"] != "http://10.0.2.100:80/anthropic" || x.Env["HTTPS_PROXY"] != "http://10.0.2.100:3128" {
+		t.Errorf("exec env %v", x.Env)
+	}
+	// The real token went to the proxy, never to the guest.
+	r := e.proxyCfgs[0].Routes[0]
+	if r.Real != fakeToken {
+		t.Errorf("route real %q", r.Real)
+	}
+	e.noSecretInGuest(fakeToken)
+	// The manifest's uid is the one the guest-files script insists on.
+	if fs := e.b.filesScript(t); !strings.Contains(fs, `"$(id -u)" != 503`) {
+		t.Errorf("files script does not check the image's uid:\n%s", fs)
+	}
+}
+
+// noSecretInGuest fails if v reached any Exec's argv, env or stdin.
+func (e *env) noSecretInGuest(vs ...string) {
+	e.t.Helper()
+	e.b.mu.Lock()
+	defer e.b.mu.Unlock()
+	for i, x := range e.b.execs {
+		all := strings.Join(x.Argv, " ") + e.b.stdins[i]
+		for k, v := range x.Env {
+			all += " " + k + "=" + v
+		}
+		for _, v := range vs {
+			if strings.Contains(all, v) {
+				e.t.Errorf("a real secret reached the guest in exec %d", i)
+			}
+		}
+	}
+}
+
+func TestSessionRefusesMissingCreds(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.run(e.options(e.claude()))
+	if err == nil || !strings.Contains(err.Error(), "brig login claude") {
+		t.Fatalf("Run: %v, want a refusal naming brig login claude", err)
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started without a login")
+	}
+	if n := e.sessionDirs(); len(n) != 0 {
+		t.Errorf("session dirs made: %v", n)
+	}
+}
+
+// R27/R30: codex and pi take more than one login; the refusal names each.
+func TestSessionMissingCredsNamesAccounts(t *testing.T) {
+	e := newEnv(t)
+	for name, want := range map[string][]string{
+		"codex": {"brig login chatgpt", "brig login openai"},
+		"pi":    {"brig login anthropic", "brig login chatgpt", "brig login openai"},
+	} {
+		_, err := e.run(e.options(e.get(name)))
+		for _, w := range want {
+			if err == nil || !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: %v, want it to name %s", name, err, w)
+			}
+		}
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started without a login")
+	}
+}
+
+func TestSessionRefusesStaleImage(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	deps.image = func(paths.Dirs, string) (string, int, error) { return "", 0, &image.Stale{Want: "abc"} }
+	_, err := e.run(e.options(e.claude()))
+	if err == nil || !strings.Contains(err.Error(), "brig setup") {
+		t.Fatalf("Run: %v, want a stale-image refusal naming brig setup", err)
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started on a stale image")
+	}
+}
+
+func TestSessionRefusesHostCheck(t *testing.T) {
+	e := newEnv(t)
+	deps.hostCheck = func() error { return errors.New("no kvm (fix: load it)") }
+	if _, err := e.run(e.options(preset.Run(nil), "true")); err == nil || !strings.Contains(err.Error(), "no kvm") {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started on a host that can't run it")
+	}
+}
+
+func TestSessionTeardownOnError(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	e.b.failMount = true
+	_, err := e.run(e.options(e.claude()))
+	if err == nil || !strings.Contains(err.Error(), "mount failed") {
+		t.Fatalf("Run: %v, want the mount's error", err)
+	}
+	if e.b.stops != 1 || e.b.discards != 1 {
+		t.Errorf("stops %d discards %d, want 1 and 1", e.b.stops, e.b.discards)
+	}
+	if !slices.Equal(e.stopped, []string{"proxy", "history.sock", "ws.sock"}) {
+		t.Errorf("servers stopped %v", e.stopped)
+	}
+	if slices.Contains(e.rec.list(), "exec") {
+		t.Error("the command ran after a failed mount")
+	}
+	if n := e.sessionDirs(); len(n) != 0 {
+		t.Errorf("session dirs left: %v", n)
+	}
+}
+
+func TestSessionTeardownOnSignal(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	entered := make(chan struct{})
+	e.b.agent = func(ctx context.Context, _ backend.ExecSpec) (int, error) {
+		close(entered)
+		<-ctx.Done()
+		return -1, ctx.Err()
+	}
+	go func() {
+		<-entered
+		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	}()
+	code, err := e.run(e.options(e.claude()))
+	if code == 0 {
+		t.Fatalf("Run after SIGTERM: %d, %v; want nonzero", code, err)
+	}
+	if code != 128+int(syscall.SIGTERM) {
+		t.Errorf("exit %d, want %d", code, 128+int(syscall.SIGTERM))
+	}
+	if e.b.stops != 1 || e.b.discards != 1 {
+		t.Errorf("stops %d discards %d", e.b.stops, e.b.discards)
+	}
+	if !slices.Equal(e.stopped, []string{"proxy", "history.sock", "ws.sock"}) {
+		t.Errorf("servers stopped %v", e.stopped)
+	}
+	if !strings.Contains(e.out.String(), "terminated") {
+		t.Errorf("output does not say why it stopped:\n%s", e.out)
+	}
+	if n := e.sessionDirs(); len(n) != 0 {
+		t.Errorf("session dirs left: %v", n)
+	}
+}
+
+func TestSessionKeep(t *testing.T) {
+	e := newEnv(t)
+	o := e.options(preset.Run(nil), "true")
+	o.Keep = true
+	if code, err := e.run(o); err != nil || code != 0 {
+		t.Fatalf("Run: %d, %v", code, err)
+	}
+	if e.b.discards != 0 {
+		t.Error("Discard called with Keep")
+	}
+	dir := e.b.specs[0].Dir
+	if !e.b.specs[0].Keep {
+		t.Error("spec without Keep")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("kept dir: %v", err)
+	}
+	if !strings.Contains(e.out.String(), dir) {
+		t.Errorf("output does not name the kept dir %s:\n%s", dir, e.out)
+	}
+	if slices.Contains(e.rec.list(), "admin /bin/sync") {
+		t.Error("a kept session is stopped by force, not shut down")
+	}
+}
+
+// deadPID is a PID that was just reaped.
+func deadPID(t *testing.T) int {
+	t.Helper()
+	c := exec.Command("true")
+	if err := c.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return c.Process.Pid
+}
+
+func TestStaleSessionDirIgnored(t *testing.T) {
+	e := newEnv(t)
+	stale := paths.Session(e.d, "20200101-000000-aaaaaa")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid := deadPID(t)
+	for _, f := range []string{brigPIDFile, "qemu.pid"} {
+		if err := os.WriteFile(filepath.Join(stale, f), []byte(fmt.Sprintf("%d\n", pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One kept by --keep stays, but its stale pidfile is reported and goes.
+	kept := paths.Session(e.d, "20200101-000000-bbbbbb")
+	os.MkdirAll(kept, 0o700)
+	os.WriteFile(filepath.Join(kept, brigPIDFile), []byte(fmt.Sprintf("%d\n", pid)), 0o600)
+	os.WriteFile(filepath.Join(kept, "qemu.pid"), []byte(fmt.Sprintf("%d\n", pid)), 0o600)
+	os.WriteFile(filepath.Join(kept, keepFile), nil, 0o600)
+	// A live session's dir is left alone.
+	live := paths.Session(e.d, "20200101-000000-cccccc")
+	os.MkdirAll(live, 0o700)
+	os.WriteFile(filepath.Join(live, brigPIDFile), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+
+	code, err := e.run(e.options(preset.Run(nil), "true"))
+	if err != nil || code != 0 {
+		t.Fatalf("Run: %d, %v", code, err)
+	}
+	out := e.out.String()
+	if !strings.Contains(out, "20200101-000000-aaaaaa") || !strings.Contains(out, "20200101-000000-bbbbbb") {
+		t.Errorf("the stale sessions are not reported:\n%s", out)
+	}
+	if strings.Contains(out, "20200101-000000-cccccc") {
+		t.Errorf("a live session was reported:\n%s", out)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(kept, keepFile)); err != nil {
+		t.Errorf("kept dir removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(kept, "qemu.pid")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("kept dir's stale pidfile: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Errorf("live dir: %v", err)
+	}
+}
+
+// R9: the session dir is made exclusively; an ID already taken is
+// drawn again.
+func TestSessionDirExclusive(t *testing.T) {
+	e := newEnv(t)
+	taken := "20200101-000000-dddddd"
+	if err := os.MkdirAll(paths.Session(e.d, taken), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(paths.Session(e.d, taken), brigPIDFile), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+	ids := []string{taken, "20200101-000000-eeeeee"}
+	deps.newID = func() string { id := ids[0]; ids = ids[1:]; return id }
+	if _, err := e.run(e.options(preset.Run(nil), "true")); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.b.specs[0].ID; got != "20200101-000000-eeeeee" {
+		t.Errorf("session ID %s", got)
+	}
+}
+
+func TestArgsPassThrough(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	if _, err := e.run(e.options(e.claude(), "--resume", "x")); err != nil {
+		t.Fatal(err)
+	}
+	a := e.b.agentExec(t).Argv
+	if n := len(a); n < 4 || !slices.Equal(a[n-4:], []string{"claude", "--dangerously-skip-permissions", "--resume", "x"}) {
+		t.Errorf("argv %q", a)
+	}
+}
+
+func TestPromptsFlagDropsSkip(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	o := e.options(e.claude(), "-p", "hi")
+	o.Prompts = true
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	a := e.b.agentExec(t).Argv
+	if slices.Contains(a, "--dangerously-skip-permissions") || !slices.Equal(a[len(a)-3:], []string{"claude", "-p", "hi"}) {
+		t.Errorf("argv %q", a)
+	}
+}
+
+func TestPromptsFlagPiWarns(t *testing.T) {
+	e := newEnv(t)
+	if err := creds.Save(e.d, preset.KeyOpenAI, "sk-proj-REALSECRET-0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	o := e.options(e.get("pi"))
+	o.Prompts = true
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.out.String(), "pi has no permission prompts") {
+		t.Errorf("no warning:\n%s", e.out)
+	}
+}
+
+func TestRunNoNetworkUnlessAllow(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.run(e.options(preset.Run(nil), "curl", "-sI", "https://example.com")); err != nil {
+		t.Fatal(err)
+	}
+	if fw := e.b.specs[0].Forwards; len(fw) != 1 || fw[0].GuestIP != workspaceIP {
+		t.Errorf("forwards without --allow: %+v", fw)
+	}
+	if len(e.proxyCfgs) != 0 {
+		t.Error("a proxy started without --allow")
+	}
+	x := e.b.agentExec(t)
+	if _, ok := x.Env["HTTPS_PROXY"]; ok {
+		t.Errorf("env %v", x.Env)
+	}
+	if a := x.Argv; !slices.Equal(a[len(a)-3:], []string{"curl", "-sI", "https://example.com"}) {
+		t.Errorf("argv %q", a)
+	}
+	if len(e.b.mounts) != 1 {
+		t.Errorf("run mounts %v, want the workspace only", e.b.mounts)
+	}
+
+	o := e.options(preset.Run(nil), "curl", "-sI", "https://example.com")
+	o.Allow = []string{"example.com:443"}
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	fw := e.b.specs[1].Forwards
+	if len(fw) != 2 || fw[1].GuestIP != proxyIP || fw[1].GuestPort != 3128 {
+		t.Errorf("forwards with --allow: %+v", fw)
+	}
+	if c := e.proxyCfgs[0]; !slices.Equal(c.Allow, []string{"example.com:443"}) || len(c.Routes) != 0 {
+		t.Errorf("proxy config %+v", c)
+	}
+	if x := e.b.agentExec(t); x.Env["HTTPS_PROXY"] != "http://10.0.2.100:3128" {
+		t.Errorf("env %v", x.Env)
+	}
+}
+
+func TestConcurrentSessionsDistinct(t *testing.T) {
+	e := newEnv(t)
+	var wg sync.WaitGroup
+	both := make(chan struct{})
+	var n int
+	var mu sync.Mutex
+	e.b.agent = func(ctx context.Context, _ backend.ExecSpec) (int, error) {
+		mu.Lock()
+		n++
+		if n == 2 {
+			close(both)
+		}
+		mu.Unlock()
+		select {
+		case <-both:
+		case <-time.After(10 * time.Second):
+			return 1, errors.New("the other session never ran alongside")
+		}
+		return 0, nil
+	}
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = e.run(e.options(preset.Run(nil), "sleep", "60"))
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := e.b.specs[0], e.b.specs[1]
+	if a.ID == b.ID || a.UUID == b.UUID || a.MAC == b.MAC || a.Dir == b.Dir {
+		t.Errorf("sessions share an identity: %+v %+v", a, b)
+	}
+	if a.Forwards[0].HostAddr == b.Forwards[0].HostAddr {
+		t.Errorf("sessions share a host address %s", a.Forwards[0].HostAddr)
+	}
+}
+
+// The agent's own exit status, 255 included, is brig's.
+func TestExitStatusIsTheAgents(t *testing.T) {
+	e := newEnv(t)
+	e.b.agent = func(context.Context, backend.ExecSpec) (int, error) { return 3, nil }
+	if code, err := e.run(e.options(preset.Run(nil), "false")); code != 3 || err != nil {
+		t.Errorf("exit %d, %v; want 3", code, err)
+	}
+	// ssh exits 255 for both its own failure and a command's 255: the
+	// guest's record of the status settles it.
+	e.b.agent = func(context.Context, backend.ExecSpec) (int, error) {
+		return 255, errors.New("ssh to the guest failed (or the command exited 255)")
+	}
+	e.b.admin = func(x backend.ExecSpec) (int, error) {
+		if x.Argv[0] == "cat" {
+			io.WriteString(x.Stdout, "255\n")
+		}
+		return 0, nil
+	}
+	if code, err := e.run(e.options(preset.Run(nil), "sh", "-c", "exit 255")); code != 255 || err != nil {
+		t.Errorf("a command's 255: exit %d, %v; want 255 and no error", code, err)
+	}
+	e.b.admin = func(x backend.ExecSpec) (int, error) {
+		if x.Argv[0] == "cat" {
+			return 1, nil // no record: the command never finished
+		}
+		return 0, nil
+	}
+	if code, err := e.run(e.options(preset.Run(nil), "true")); code != 255 || err == nil {
+		t.Errorf("ssh's own 255: exit %d, %v; want 255 and an error", code, err)
+	}
+}
+
+// The command runs in the workspace, records its status for the check
+// above, and a guest-side Ctrl-C still records one.
+func TestWrapperScript(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.run(e.options(preset.Run(nil), "echo", "a b")); err != nil {
+		t.Fatal(err)
+	}
+	a := e.b.agentExec(t).Argv
+	if a[0] != "/bin/sh" || a[1] != "-c" || a[4] != "/Users/"+testUser+"/work/proj" || !strings.HasPrefix(a[5], "/tmp/brig-exit-") {
+		t.Fatalf("argv %q", a)
+	}
+	// Run the wrapper here with sh, as the guest would, on a temp dir.
+	dir := t.TempDir()
+	status := filepath.Join(dir, "status")
+	out, err := exec.Command("/bin/sh", "-c", a[2], a[3], dir, status, "sh", "-c", "pwd; exit 7").CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 7 || strings.TrimSpace(string(out)) != dir {
+		t.Errorf("wrapper: %v %q", err, out)
+	}
+	if b, _ := os.ReadFile(status); strings.TrimSpace(string(b)) != "7" {
+		t.Errorf("status file %q", b)
+	}
+}
+
+func TestScreenPrintsVNC(t *testing.T) {
+	e := newEnv(t)
+	o := e.options(preset.Run(nil), "true")
+	o.Screen = true
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	if !e.b.specs[0].Screen || !strings.Contains(e.out.String(), "VNC: 127.0.0.1:5910") {
+		t.Errorf("screen %v, output:\n%s", e.b.specs[0].Screen, e.out)
+	}
+}
+
+func TestNotYetBuiltFlagsRefused(t *testing.T) {
+	e := newEnv(t)
+	for _, set := range []func(*Options){
+		func(o *Options) { o.Clone = true },
+		func(o *Options) { o.Forge = true },
+		func(o *Options) { o.GUI = true },
+	} {
+		o := e.options(preset.Run(nil), "true")
+		set(&o)
+		if _, err := e.run(o); err == nil {
+			t.Errorf("%+v ran", o)
+		}
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started")
+	}
+}
+
+// Step 6: the preset's Settings are copied into the history and served
+// read-only; a credential file beside them is never copied, nor one a
+// Settings entry names.
+func TestSettingsCopiedReadOnly(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	os.MkdirAll(filepath.Join(e.home, ".claude"), 0o700)
+	os.WriteFile(filepath.Join(e.home, ".claude", "CLAUDE.md"), []byte("be brief\n"), 0o644)
+	os.WriteFile(filepath.Join(e.home, ".claude", ".credentials.json"), []byte(`{"secret":"REALCRED"}`), 0o600)
+	hist := filepath.Join(e.d.State, "history", "claude")
+	os.MkdirAll(hist, 0o700)
+	os.WriteFile(filepath.Join(hist, "CLAUDE.md"), []byte("old copy\n"), 0o644)
+
+	var policy workspace.Policy
+	serve := deps.serveFS
+	deps.serveFS = func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error) {
+		if filepath.Base(sock) == "history.sock" {
+			policy = p
+			if root != hist {
+				t.Errorf("history root %s, want %s", root, hist)
+			}
+		}
+		if o != (workspace.Owner{UID: testUID, GID: guestGID}) {
+			t.Errorf("owner %+v", o)
+		}
+		return serve(ctx, sock, root, p, o)
+	}
+	p := e.claude()
+	p.Settings = append(p.Settings, ".claude/.credentials.json")
+	if _, err := e.run(e.options(p)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(hist, "CLAUDE.md")); string(b) != "be brief\n" {
+		t.Errorf("history CLAUDE.md %q", b)
+	}
+	if _, err := os.Lstat(filepath.Join(hist, ".credentials.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a credential file was copied: %v", err)
+	}
+	if !strings.Contains(e.out.String(), ".credentials.json") {
+		t.Errorf("the excluded credential file is not named:\n%s", e.out)
+	}
+	if policy == nil || !policy.Denies("CLAUDE.md") || policy.Denies("projects/x.jsonl") {
+		t.Errorf("history policy does not hold CLAUDE.md read-only and the rest writable")
+	}
+
+	// Gone from the host: gone from the history too.
+	os.Remove(filepath.Join(e.home, ".claude", "CLAUDE.md"))
+	if _, err := e.run(e.options(e.claude())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(hist, "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an earlier copy outlived the host file: %v", err)
+	}
+}
+
+// A Settings entry that resolves to a credential file through a symlink
+// is excluded too, and a directory is never copied.
+func TestSettingsSymlinkToCredentialExcluded(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	os.MkdirAll(filepath.Join(e.home, ".claude"), 0o700)
+	os.WriteFile(filepath.Join(e.home, "auth.json"), []byte("REALCRED"), 0o600)
+	os.Symlink(filepath.Join(e.home, "auth.json"), filepath.Join(e.home, ".claude", "CLAUDE.md"))
+	if _, err := e.run(e.options(e.claude())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(e.d.State, "history", "claude", "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a symlinked credential was copied: %v", err)
+	}
+}
+
+// Task 7: codex's and pi's first-run downloads live in the image's
+// pre-warm dir; each session links them into its history mount,
+// read-only.
+func TestPrewarmLinks(t *testing.T) {
+	e := newEnv(t)
+	if err := creds.Save(e.d, preset.KeyOpenAI, "sk-proj-REALSECRET-0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	hist := filepath.Join(e.d.State, "history", "codex")
+	os.MkdirAll(filepath.Join(hist, "packages", "junk"), 0o700) // a real dir a guest made
+	var policy workspace.Policy
+	serve := deps.serveFS
+	deps.serveFS = func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error) {
+		if filepath.Base(sock) == "history.sock" {
+			policy = p
+		}
+		return serve(ctx, sock, root, p, o)
+	}
+	if _, err := e.run(e.options(e.get("codex"))); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.Readlink(filepath.Join(hist, "packages"))
+	if want := "/Users/" + testUser + "/Library/brig-prewarm/codex-packages"; err != nil || got != want {
+		t.Errorf("packages link %q, %v; want %q", got, err, want)
+	}
+	if policy == nil || !policy.Denies("packages") {
+		t.Error("the link is not read-only")
+	}
+
+	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(e.options(e.get("pi"))); err != nil {
+		t.Fatal(err)
+	}
+	for rel, want := range map[string]string{
+		"install": "/Users/" + testUser + "/Library/brig-prewarm/pi-install",
+		"bin/fd":  "/usr/local/mavergreen/fd/bin/fd",
+		"bin/rg":  "/usr/local/mavergreen/rg/bin/rg",
+	} {
+		got, err := os.Readlink(filepath.Join(e.d.State, "history", "pi", rel))
+		if err != nil || got != want {
+			t.Errorf("pi %s link %q, %v; want %q", rel, got, err, want)
+		}
+	}
+}
+
+// fakeJWT is a JWT-shaped token with claims.
+func fakeJWT(claims map[string]any) string {
+	enc := base64.RawURLEncoding
+	b, _ := json.Marshal(claims)
+	return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString(b) + "." + enc.EncodeToString([]byte("REALSIGNATURE-xyz"))
+}
+
+// R24/R27: a ChatGPT login goes to the proxy as a refreshing source; the
+// guest's auth.json carries placeholder JWTs with the account's claims,
+// JSON-escaped markers, and no real token.
+func TestChatGPTLoginSwapped(t *testing.T) {
+	e := newEnv(t)
+	acct := `acct-"quoted"-1`
+	auth := map[string]any{"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": acct, "chatgpt_plan_type": "plus"}}
+	real := creds.OAuth{Access: fakeJWT(auth), Refresh: "rt-REALREFRESH-0123456789", IDToken: fakeJWT(auth), Expires: time.Now().Add(time.Hour)}
+	if err := creds.SaveOAuth(e.d, preset.KeyChatGPT, real); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(e.options(e.get("codex"))); err != nil {
+		t.Fatal(err)
+	}
+	c := e.proxyCfgs[0]
+	if len(c.Routes) != 1 || c.Routes[0].Source == nil || c.Routes[0].Real != "" {
+		t.Fatalf("routes %+v", c.Routes)
+	}
+	if _, err := c.Routes[0].Source.Value(context.Background()); err != nil {
+		t.Errorf("source: %v", err)
+	}
+	if c.Routes[0].Source.Secrets()[0] != real.Access {
+		t.Error("source does not hold the saved login")
+	}
+	ph := c.Routes[0].Placeholder
+	if len(c.Tokens) != 1 || c.Tokens[0].AccessToken != ph || c.Tokens[0].IDToken == "" {
+		t.Errorf("token route %+v", c.Tokens)
+	}
+	script := e.b.filesScript(t)
+	e.noSecretInGuest(real.Access, real.Refresh, "REALSIGNATURE")
+	// Pull auth.json's contents back out of the script and parse it.
+	i := strings.Index(script, "{\"auth_mode\"")
+	if i < 0 {
+		t.Fatalf("no auth.json in:\n%s", script)
+	}
+	j := strings.Index(script[i:], "}\n'")
+	var m map[string]any
+	body := strings.ReplaceAll(script[i:i+j+2], `'\''`, `'`)
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("auth.json is not JSON (%v):\n%s", err, body)
+	}
+	tok := m["tokens"].(map[string]any)
+	if tok["account_id"] != acct || tok["access_token"] != ph {
+		t.Errorf("auth.json tokens %v", tok)
+	}
+	if !strings.Contains(script, "openai_base_url") {
+		t.Error("config.toml not written")
+	}
+	for _, m := range []string{preset.AccessToken, preset.IDToken, preset.AccountID, preset.LastRefresh, preset.Workspace} {
+		if strings.Contains(script, m) {
+			t.Errorf("marker %s left unsubstituted", m)
+		}
+	}
+	claims := jwtClaims(ph)
+	if a, _ := claims["https://api.openai.com/auth"].(map[string]any); a["chatgpt_account_id"] != acct {
+		t.Errorf("placeholder claims %v", claims)
+	}
+	if !strings.Contains(fmt.Sprint(claims), "brig-placeholder-codex") {
+		t.Errorf("placeholder %v does not name itself", claims)
+	}
+}
+
+// R27: pi takes the login the host has, subscription first, and says
+// when a Claude subscription is billed as extra usage.
+func TestPiPicksLoginByKind(t *testing.T) {
+	e := newEnv(t)
+	if err := creds.Save(e.d, preset.KeyOpenAI, "sk-proj-REALSECRET-0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(e.options(e.get("pi"))); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.proxyCfgs[0].Routes[0]; r.Prefix != "/openai/" {
+		t.Errorf("route %s, want /openai/", r.Prefix)
+	}
+	if strings.Contains(e.out.String(), "extra usage") {
+		t.Error("billing note without a Claude subscription")
+	}
+	e.saveClaudeToken()
+	if _, err := e.run(e.options(e.get("pi"))); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.proxyCfgs[1].Routes[0]; r.Prefix != "/anthropic/" || r.Real != fakeToken {
+		t.Errorf("route %s, want /anthropic/ with the token", r.Prefix)
+	}
+	if !strings.Contains(e.out.String(), "extra usage") {
+		t.Errorf("no billing note:\n%s", e.out)
+	}
+}
+
+// The Workspace marker takes the guest work path, JSON-escaped in a
+// JSON file.
+func TestWorkspaceMarker(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	e.folder = filepath.Join(filepath.Dir(e.folder), `my "proj"`)
+	os.MkdirAll(e.folder, 0o755)
+	if _, err := e.run(e.options(e.claude())); err != nil {
+		t.Fatal(err)
+	}
+	s := e.b.filesScript(t)
+	if !strings.Contains(s, `"/Users/someone/work/my \"proj\"":{"hasTrustDialogAccepted":true}`) {
+		t.Errorf("claude.json lacks the escaped workspace:\n%s", s)
+	}
+}
+
+// The guest-files script really writes the files, and refuses a guest
+// user with another uid.
+func TestFilesScriptRuns(t *testing.T) {
+	dir := t.TempDir()
+	files := []preset.File{
+		{Path: dir + "/a/b.json", Mode: 0o600, Contents: "{\"k\":\"it's\"}\n"},
+		{Path: dir + "/c.toml", Mode: 0o644, Contents: "x = 1\n"},
+	}
+	uid := os.Getuid()
+	out, err := exec.Command("/bin/sh", "-c", filesScript(files, uid)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if b, _ := os.ReadFile(dir + "/a/b.json"); string(b) != files[0].Contents {
+		t.Errorf("b.json %q", b)
+	}
+	if fi, _ := os.Stat(dir + "/c.toml"); fi.Mode().Perm() != 0o644 {
+		t.Errorf("c.toml mode %v", fi.Mode())
+	}
+	if err := exec.Command("/bin/sh", "-c", filesScript(nil, uid+1)).Run(); err == nil {
+		t.Error("the script ran as the wrong uid")
+	}
+}
+
+// ssh dying (killed, or unable to start) gives Exec -1; brig exits 1,
+// never os.Exit(-1), which would be 255 and look like the agent's.
+func TestNegativeExecCodeExitsOne(t *testing.T) {
+	e := newEnv(t)
+	e.b.agent = func(context.Context, backend.ExecSpec) (int, error) {
+		return -1, errors.New("qemu: ssh: signal: killed")
+	}
+	if code, err := e.run(e.options(preset.Run(nil), "true")); code != 1 || err == nil {
+		t.Errorf("exit %d, %v; want 1 and the error", code, err)
+	}
+}
+
+// A signal after the command has exited, during teardown, doesn't take
+// over the command's own status.
+func TestSignalDuringTeardownKeepsTheExit(t *testing.T) {
+	e := newEnv(t)
+	e.b.agent = func(context.Context, backend.ExecSpec) (int, error) { return 4, nil }
+	e.b.onStop = func() {
+		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if strings.Contains(e.out.String(), "terminated") {
+				return
+			}
+		}
+		t.Error("the signal never arrived")
+	}
+	if code, err := e.run(e.options(preset.Run(nil), "true")); code != 4 || err != nil {
+		t.Errorf("exit %d, %v; want the command's 4", code, err)
+	}
+	if e.b.discards != 1 {
+		t.Errorf("discards %d", e.b.discards)
+	}
+}
+
+// Markers are replaced in one pass: a folder named like a marker stays
+// itself, and never becomes the placeholder.
+func TestWorkspaceNamedLikeAMarker(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	e.folder = filepath.Join(filepath.Dir(e.folder), preset.AccessToken)
+	os.MkdirAll(e.folder, 0o755)
+	if _, err := e.run(e.options(e.claude())); err != nil {
+		t.Fatal(err)
+	}
+	s := e.b.filesScript(t)
+	if !strings.Contains(s, `"/Users/someone/work/@ACCESS_TOKEN@":{"hasTrustDialogAccepted":true}`) {
+		t.Errorf("the workspace name was substituted:\n%s", s)
+	}
+}
+
+// A marker in a file brig has no escaper for is refused, not written raw.
+func TestMarkerInNonJSONFileRefused(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	p := e.claude()
+	p.Files = append(p.Files, preset.File{Path: "/Users/someone/.x.toml", Mode: 0o600, Contents: "dir = \"" + preset.Workspace + "\"\n"})
+	_, err := e.run(e.options(p))
+	if err == nil || !strings.Contains(err.Error(), ".x.toml") {
+		t.Fatalf("Run: %v, want a refusal naming the file", err)
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started")
+	}
+}
+
+// The shared OAuth source's log reaches every live session's log, and
+// outlives the session that made the source.
+func TestSharedSourceLogOutlivesFirstSession(t *testing.T) {
+	e := newEnv(t)
+	auth := map[string]any{"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "acct-1"}}
+	real := creds.OAuth{Access: fakeJWT(auth), Refresh: "rt-REALREFRESH-0123456789", Expires: time.Now().Add(time.Hour)}
+	if err := creds.SaveOAuth(e.d, preset.KeyChatGPT, real); err != nil {
+		t.Fatal(err)
+	}
+	var a, b syncBuffer
+	_, relA, err := acquireSource(e.d, preset.KeyChatGPT, real, &a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, relB, err := acquireSource(e.d, preset.KeyChatGPT, real, &b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources.Lock()
+	log := sources.m[creds.Path(e.d, preset.KeyChatGPT)].log
+	sources.Unlock()
+	io.WriteString(log, "one\n")
+	if err := relA(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(log, "two\n")
+	if a.String() != "one\n" || b.String() != "one\ntwo\n" {
+		t.Errorf("logs %q and %q", a.String(), b.String())
+	}
+	if err := relB(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sources.Lock()
+	defer sources.Unlock()
+	if len(sources.m) != 0 {
+		t.Error("the last release left the source registered")
+	}
+}

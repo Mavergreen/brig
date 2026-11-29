@@ -1,0 +1,526 @@
+//go:build linux
+
+// Package session runs one brig session: a fresh VM on an overlay of the
+// prepared image, the user's folder mounted in it, the agent's history
+// beside it, the proxy as its only way out, and the command run as the
+// guest user in the folder. Everything it starts it stops, in reverse,
+// on success, on any error and on SIGINT, SIGTERM or SIGHUP.
+package session
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/Mavergreen/brig/internal/backend"
+	"github.com/Mavergreen/brig/internal/creds"
+	"github.com/Mavergreen/brig/internal/hostcheck"
+	"github.com/Mavergreen/brig/internal/image"
+	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/preset"
+	"github.com/Mavergreen/brig/internal/proxy"
+	"github.com/Mavergreen/brig/internal/workspace"
+	"github.com/Mavergreen/brig/pins"
+)
+
+// The guest's fixed addresses for what brig serves (the plan's table).
+const (
+	proxyIP          = "10.0.2.100"
+	proxyHTTPPort    = 80
+	proxyConnectPort = 3128
+	workspaceIP      = "10.0.2.101"
+	historyIP        = "10.0.2.102"
+	nfsPort          = 2049
+)
+
+// guestGID is the guest user's group in the prepared image, staff
+// (brig setup's userScript). Its uid is in the image's manifest. The NFS
+// exports show every file as theirs; the guest-files script checks the
+// uid before the command runs, a backstop for a manifest that is wrong.
+const guestGID = 20
+
+// Files brig keeps in a session dir besides the backend's.
+const (
+	brigPIDFile = "brig.pid" // the brig process running the session
+	keepFile    = "keep"     // --keep: the dir outlives the session
+	wsSocket    = "ws.sock"
+	histSocket  = "history.sock"
+	proxyLog    = "proxy.log"
+)
+
+// Options are one session's choices.
+type Options struct {
+	Preset preset.Preset // preset.Get(name, image.GuestHome(User)), or preset.Run
+	Args   []string      // after the preset's Argv, unchanged
+	Folder string        // the host folder to mount; "" is the current one
+	// Clone, Forge and GUI are not built yet (Tasks 10 and 11): refused.
+	Clone, Keep, Screen, GUI, Forge, Prompts bool
+	Allow                                    []string // CONNECT host:port, beyond the preset's
+	User                                     string   // the guest user (image.HostGuestUser)
+	Home                                     string   // the host home the preset's Settings are read from
+}
+
+// Stdio is the session command's standard I/O.
+type Stdio struct {
+	In       io.Reader
+	Out, Err io.Writer
+	TTY      bool // In (and Out) are a terminal: the command gets one too
+}
+
+// deps are what a session needs from the host, swapped by tests.
+var deps = struct {
+	hostCheck  func() error
+	image      func(d paths.Dirs, user string) (img string, uid int, err error)
+	serveFS    func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error)
+	serveProxy func(ctx context.Context, c proxy.Config, dir string) (string, string, func() error, error)
+	newID      func() string
+}{
+	hostCheck: func() error { return hostcheck.Check(hostcheck.Root("/"), exec.LookPath) },
+	image: func(d paths.Dirs, user string) (string, int, error) {
+		p, err := image.LoadPins(bytes.NewReader(pins.Products))
+		if err != nil {
+			return "", 0, err
+		}
+		img, m, err := image.CurrentManifest(d, p, user)
+		return img, m.UID, err
+	},
+	serveFS:    workspace.Serve,
+	serveProxy: proxy.Serve,
+	newID:      paths.NewSessionID,
+}
+
+// session is one Run's state.
+type session struct {
+	d   paths.Dirs
+	b   backend.Backend
+	o   Options
+	io  Stdio
+	p   preset.Preset
+	say func(format string, args ...any)
+
+	id, dir string
+	work    string // the workspace's guest path
+	vm      backend.Session
+	undo    []func() // teardown, run last first
+	stopCtx context.Context
+}
+
+// Run runs o in a fresh VM and returns the command's exit status. A
+// refusal or failure before the command ran is an error (exit 1); a
+// signal is 128 plus its number. Teardown always runs.
+func Run(ctx context.Context, d paths.Dirs, b backend.Backend, o Options, stdio Stdio) (exit int, err error) {
+	s := &session{d: d, b: b, o: o, io: stdio, p: o.Preset}
+	s.say = func(format string, args ...any) { fmt.Fprintf(stdio.Err, "brig: "+format+"\n", args...) }
+
+	// The first signal stops the command and tears down (a kept guest
+	// shuts down); a second forces the VM off.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	stopCtx, force := context.WithCancel(context.WithoutCancel(ctx))
+	defer force()
+	s.stopCtx = stopCtx
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	// A signal decides the exit status only while the session is running
+	// (booting or running the command), not during teardown after the
+	// command has exited.
+	var mu sync.Mutex
+	running := true
+	var got syscall.Signal
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		n := 0
+		for {
+			select {
+			case sig := <-sigs:
+				n++
+				mu.Lock()
+				if running && got == 0 {
+					got = sig.(syscall.Signal)
+				}
+				mu.Unlock()
+				if n == 1 {
+					s.say("%v; stopping the session", sig)
+					cancelRun()
+				} else {
+					s.say("%v again; forcing the VM off", sig)
+					force()
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	defer s.teardown()
+
+	code, err := s.run(runCtx)
+	mu.Lock()
+	running = false
+	sig := got
+	mu.Unlock()
+	if sig != 0 {
+		return 128 + int(sig), nil
+	}
+	// ssh killed or unable to start gives -1; os.Exit(-1) would be 255,
+	// which reads as the command's own.
+	if err != nil && code <= 0 {
+		code = 1
+	}
+	return code, err
+}
+
+// push adds a teardown step.
+func (s *session) push(f func()) { s.undo = append(s.undo, f) }
+
+func (s *session) teardown() {
+	for i := len(s.undo) - 1; i >= 0; i-- {
+		s.undo[i]()
+	}
+	s.undo = nil
+}
+
+func (s *session) run(ctx context.Context) (int, error) {
+	o := s.o
+	switch {
+	case o.Clone:
+		return 1, errors.New("--clone is not built yet")
+	case o.Forge:
+		return 1, errors.New("--forge is not built yet")
+	case o.GUI:
+		return 1, errors.New("--gui is not built yet")
+	case o.User == "":
+		return 1, errors.New("session: no guest user")
+	}
+	argv := s.argv()
+	if len(argv) == 0 {
+		return 1, errors.New("brig run needs a command: brig run CMD [args...]")
+	}
+	agent := s.p.GuestHome != ""
+	ghome := image.GuestHome(o.User)
+	if agent && !strings.HasPrefix(s.p.GuestHome, ghome+"/") {
+		return 1, fmt.Errorf("session: the %s preset's history %s is not in the guest user's home %s", s.p.Name, s.p.GuestHome, ghome)
+	}
+	folder := o.Folder
+	if folder == "" {
+		var err error
+		if folder, err = os.Getwd(); err != nil {
+			return 1, err
+		}
+	}
+	folder, err := filepath.Abs(folder)
+	if err != nil {
+		return 1, err
+	}
+	base := filepath.Base(folder)
+	if base == "/" || base == "." {
+		return 1, fmt.Errorf("brig mounts a folder, not %s", folder)
+	}
+	s.work = ghome + "/work/" + base
+
+	// 1. the host; 2. the image; 3. the login.
+	if err := deps.hostCheck(); err != nil {
+		return 1, err
+	}
+	img, uid, err := deps.image(s.d, o.User)
+	if err != nil {
+		return 1, err
+	}
+	var l *login
+	if s.p.Mode == preset.Swap && len(s.p.Auth) > 0 {
+		if l, err = pickLogin(s.d, s.p); err != nil {
+			return 1, err
+		}
+	}
+	if o.Prompts && agent && len(s.p.PromptsFlags) == 0 {
+		s.say("%s has no permission prompts; --prompts changes nothing", s.p.Name)
+	}
+	if l != nil && s.p.Name == "pi" && l.v.Provider == preset.ProviderAnthropic && l.v.Kind == creds.KindToken {
+		s.say("pi on a Claude subscription is a third-party harness: Anthropic bills it as extra usage, per token, not against your plan's limits")
+	}
+
+	// 4. the session dir and identity.
+	sweep(s.d, s.say)
+	if s.id, s.dir, err = newSessionDir(s.d, o.Keep); err != nil {
+		return 1, err
+	}
+	s.push(s.finish)
+	uuid, mac := backend.NewIdentity()
+	owner := workspace.Owner{UID: uint32(uid), GID: guestGID}
+	// The servers outlive a signal until the VM is down: a guest shutting
+	// down with its NFS server gone hangs.
+	srvCtx, cancelSrv := context.WithCancel(context.WithoutCancel(ctx))
+	s.push(cancelSrv)
+
+	// 5. the workspace.
+	wsSock := filepath.Join(s.dir, wsSocket)
+	_, stopWS, err := deps.serveFS(srvCtx, wsSock, folder, workspace.Folder{}, owner)
+	if err != nil {
+		return 1, err
+	}
+	s.push(func() { s.report("stopping the workspace server", stopWS()) })
+	fwd := []backend.Forward{{GuestIP: workspaceIP, GuestPort: nfsPort, HostAddr: wsSock}}
+
+	// 6. the history, with the preset's Settings and the pre-warm links
+	// read-only.
+	if agent {
+		hist, ro, err := prepareHistory(s.d, s.p, o.Home, o.User, s.id, s.say)
+		if err != nil {
+			return 1, err
+		}
+		hSock := filepath.Join(s.dir, histSocket)
+		_, stopHist, err := deps.serveFS(srvCtx, hSock, hist, workspace.ReadOnly(ro), owner)
+		if err != nil {
+			return 1, err
+		}
+		s.push(func() { s.report("stopping the history server", stopHist()) })
+		fwd = append(fwd, backend.Forward{GuestIP: historyIP, GuestPort: nfsPort, HostAddr: hSock})
+	}
+
+	// 7. the proxy, and what the guest needs to reach it.
+	env := maps.Clone(s.p.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	files := slices.Clone(s.p.Files)
+	allow := append(slices.Clone(s.p.Allow), o.Allow...)
+	if agent || len(allow) > 0 {
+		cfg := proxy.Config{Allow: allow}
+		markers := map[string]string{preset.Workspace: s.work, preset.LastRefresh: time.Now().UTC().Format(time.RFC3339)}
+		logf, err := os.OpenFile(filepath.Join(s.dir, proxyLog), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return 1, err
+		}
+		cfg.Log = logf
+		var release func(context.Context) error
+		if l != nil {
+			r, toks, m, rel, err := l.wire(s.d, s.p.Name, logf)
+			if err != nil {
+				logf.Close()
+				return 1, err
+			}
+			cfg.Routes, cfg.Tokens, release = []proxy.Route{r}, toks, rel
+			maps.Copy(markers, m)
+			maps.Copy(env, l.v.Env)
+			files = append(files, l.v.Files...)
+		}
+		if files, err = substitute(files, markers); err != nil {
+			logf.Close()
+			if release != nil {
+				release(context.Background())
+			}
+			return 1, err
+		}
+		raw := replacer(markers, nil)
+		for k, v := range env {
+			env[k] = raw.Replace(v)
+		}
+		httpSock, connSock, stopProxy, err := deps.serveProxy(srvCtx, cfg, s.dir)
+		if err != nil {
+			if release != nil {
+				release(context.Background())
+			}
+			logf.Close()
+			return 1, err
+		}
+		s.push(func() {
+			s.slow("the proxy is finishing a login refresh, so the rotated login is saved", func() error {
+				err := stopProxy()
+				if release != nil {
+					err = errors.Join(err, release(context.Background()))
+				}
+				return err
+			})
+			logf.Close()
+		})
+		if len(cfg.Routes) > 0 {
+			fwd = append(fwd, backend.Forward{GuestIP: proxyIP, GuestPort: proxyHTTPPort, HostAddr: httpSock})
+		}
+		fwd = append(fwd, backend.Forward{GuestIP: proxyIP, GuestPort: proxyConnectPort, HostAddr: connSock})
+		p := fmt.Sprintf("http://%s:%d", proxyIP, proxyConnectPort)
+		env["HTTPS_PROXY"], env["https_proxy"] = p, p
+		np := strings.Join([]string{proxyIP, workspaceIP, historyIP}, ",")
+		env["NO_PROXY"], env["no_proxy"] = np, np
+	}
+
+	// 8. the VM.
+	vm, err := s.b.Start(ctx, backend.SessionSpec{
+		ID: s.id, UUID: uuid, MAC: mac, Image: img, Dir: s.dir,
+		AdminKey: image.AdminKeyPath(s.d), Forwards: fwd, Screen: o.Screen, Keep: o.Keep,
+	})
+	if err != nil {
+		return 1, err
+	}
+	s.vm = vm
+	s.push(s.stopVM)
+	if o.Screen {
+		fmt.Fprintf(s.io.Err, "VNC: %s\n", vm.ScreenAddr())
+	}
+
+	// 9. the mounts.
+	if err := vm.Mount(ctx, workspaceIP, s.work); err != nil {
+		return 1, err
+	}
+	if agent {
+		if err := vm.Mount(ctx, historyIP, s.p.GuestHome); err != nil {
+			return 1, err
+		}
+	}
+
+	// 10. a Fallback preset's token outlives the session.
+	if s.p.Mode == preset.Fallback {
+		s.say("%s signs in inside the VM: a token used there stays valid until you revoke it", s.p.Name)
+	}
+
+	// 11. the guest's files, then the command, as the guest user, in the
+	// workspace.
+	var out bytes.Buffer
+	code, err := vm.Exec(ctx, backend.ExecSpec{User: o.User, Argv: []string{"/bin/sh", "-s"},
+		Stdin: strings.NewReader(filesScript(files, uid)), Stdout: &out, Stderr: &out})
+	if err != nil {
+		return 1, err
+	}
+	if code != 0 {
+		return 1, fmt.Errorf("preparing the guest exited %d: %s", code, bytes.TrimSpace(out.Bytes()))
+	}
+	exitFile := "/tmp/brig-exit-" + s.id
+	code, err = vm.Exec(ctx, backend.ExecSpec{
+		User: o.User, Argv: append([]string{"/bin/sh", "-c", wrapper, "brig", s.work, exitFile}, argv...),
+		Env: env, TTY: s.io.TTY, Stdin: s.io.In, Stdout: s.io.Out, Stderr: s.io.Err,
+	})
+	switch {
+	case ctx.Err() != nil:
+		return code, nil // a signal: Run gives its status
+	case err != nil && code == 255:
+		// ssh's own failure, or the command's 255? The guest's record says.
+		var rec bytes.Buffer
+		c, cerr := vm.Exec(ctx, backend.ExecSpec{Argv: []string{"cat", exitFile}, Stdout: &rec, Stderr: io.Discard})
+		if cerr == nil && c == 0 && strings.TrimSpace(rec.String()) == "255" {
+			return 255, nil
+		}
+		return 255, err
+	}
+	return code, err
+}
+
+// argv is the command: the preset's Argv, less its prompts flags with
+// --prompts, then the user's arguments.
+func (s *session) argv() []string {
+	var a []string
+	for _, w := range s.p.Argv {
+		if s.o.Prompts && slices.Contains(s.p.PromptsFlags, w) {
+			continue
+		}
+		a = append(a, w)
+	}
+	return append(a, s.o.Args...)
+}
+
+// wrapper runs the command ("$@" after the work dir and the status
+// file) in the work dir and records its exit status, so a 255 from the
+// command can be told from ssh's own. A Ctrl-C in the guest's terminal
+// reaches the command; the trap (a handler, which exec resets, unlike an
+// ignore) keeps sh alive to record what it exited with.
+const wrapper = `cd "$1" || exit 125
+f=$2
+shift 2
+trap : INT
+"$@"
+s=$?
+echo "$s" > "$f" 2>/dev/null
+exit "$s"`
+
+// stopVM stops the guest. A discarded session is synced, so the NFS
+// client's last writes reach the host, and then forced off, since
+// nothing in its overlay is kept; a kept one shuts down.
+func (s *session) stopVM() {
+	if s.o.Keep {
+		s.report("stopping the VM", s.vm.Stop(s.stopCtx))
+		return
+	}
+	sctx, cancel := context.WithTimeout(s.stopCtx, 15*time.Second)
+	s.vm.Exec(sctx, backend.ExecSpec{Argv: []string{"/bin/sync"}, Stdout: io.Discard, Stderr: io.Discard})
+	cancel()
+	forced, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.vm.Stop(forced) // its "forced" error is the point here
+}
+
+// finish discards the session dir, or says where it is kept.
+func (s *session) finish() {
+	if s.o.Keep {
+		s.say("kept the session in %s", s.dir)
+		return
+	}
+	if s.vm != nil {
+		if err := s.vm.Discard(); err != nil {
+			s.report("discarding the session", err)
+			return
+		}
+	}
+	s.report("removing the session dir", os.RemoveAll(s.dir))
+}
+
+func (s *session) report(what string, err error) {
+	if err != nil {
+		s.say("%s: %v", what, err)
+	}
+}
+
+// slow runs f, saying once what it waits for if it takes a while.
+func (s *session) slow(what string, f func() error) {
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		s.report("stopping the proxy", err)
+		return
+	case <-time.After(2 * time.Second):
+	}
+	s.say("waiting: %s", what)
+	s.report("stopping the proxy", <-done)
+}
+
+// newSessionDir makes <State>/sessions/<id> exclusively (R9), drawing a
+// new ID while one is taken, and records brig's PID there.
+func newSessionDir(d paths.Dirs, keep bool) (id, dir string, err error) {
+	if err := os.MkdirAll(filepath.Join(d.State, "sessions"), 0o700); err != nil {
+		return "", "", err
+	}
+	for range 100 {
+		id = deps.newID()
+		dir = paths.Session(d, id)
+		err = os.Mkdir(dir, 0o700)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", err
+		}
+		werr := os.WriteFile(filepath.Join(dir, brigPIDFile), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+		if werr == nil && keep {
+			werr = os.WriteFile(filepath.Join(dir, keepFile), nil, 0o600)
+		}
+		if werr != nil {
+			os.RemoveAll(dir)
+			return "", "", werr
+		}
+		return id, dir, nil
+	}
+	return "", "", fmt.Errorf("session: no free session ID under %s", filepath.Join(d.State, "sessions"))
+}

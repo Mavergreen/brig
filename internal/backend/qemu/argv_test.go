@@ -214,7 +214,7 @@ func TestRemoteCommand(t *testing.T) {
 func TestMountCommand(t *testing.T) {
 	got := mountCommand("10.0.2.101", "/Users/someone/work", "someone")
 	want := "sudo -n mkdir -p /Users/someone/work && " +
-		"sudo -n mount_nfs -o vers=3,tcp,port=2049,mountport=2049,nolocks,locallocks 10.0.2.101:/ /Users/someone/work && " +
+		"sudo -n mount_nfs -o vers=3,tcp,port=2049,mountport=2049,locallocks 10.0.2.101:/ /Users/someone/work && " +
 		"sudo -n chown someone /Users/someone/work"
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)

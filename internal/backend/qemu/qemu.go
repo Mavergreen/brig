@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Mavergreen/brig/internal/backend"
@@ -200,6 +201,9 @@ func (b *qemuBackend) boot(ctx context.Context, s backend.SessionSpec, fw Firmwa
 	defer logf.Close()
 	q.cmd = exec.Command("qemu-system-x86_64", argvWith(s, fw, q.sshPort, q.vncDisplay)...)
 	q.cmd.Stdout, q.cmd.Stderr = logf, logf
+	// Its own process group: a Ctrl-C or hangup at brig's terminal goes
+	// to brig, which stops QEMU itself (guest first), not to QEMU.
+	q.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := q.cmd.Start(); err != nil {
 		return nil, fmt.Errorf("qemu: %w", err)
 	}

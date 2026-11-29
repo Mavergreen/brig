@@ -67,7 +67,7 @@ func startSpec(dir string) backend.SessionSpec {
 
 const touchOverlay = `for a; do last=$a; done; : > "$last"`
 
-// M2: a failed Start leaves a Dir it didn't create, and the caller's files.
+// A failed Start leaves a Dir it didn't create, and the caller's files.
 func TestStartFailureKeepsCallersDir(t *testing.T) {
 	fakeTools(t, map[string]string{"qemu-img": `echo "qemu-img: boom" >&2; exit 1`})
 	dir := filepath.Join(t.TempDir(), "s")
@@ -86,7 +86,7 @@ func TestStartFailureKeepsCallersDir(t *testing.T) {
 	}
 }
 
-// M2: a Dir Start created is removed when Start fails.
+// A Dir Start created is removed when Start fails.
 func TestStartFailureRemovesDirItMade(t *testing.T) {
 	fakeTools(t, map[string]string{"qemu-img": `exit 1`})
 	dir := filepath.Join(t.TempDir(), "s")
@@ -98,7 +98,7 @@ func TestStartFailureRemovesDirItMade(t *testing.T) {
 	}
 }
 
-// M3: when the port retries run out, the error carries QEMU's words.
+// When the port retries run out, the error carries QEMU's words.
 func TestStartPortTakenExhausted(t *testing.T) {
 	count := filepath.Join(t.TempDir(), "count")
 	fakeTools(t, map[string]string{
@@ -122,7 +122,7 @@ exit 1`,
 	}
 }
 
-// N3: with Screen, the port-taken error names the VNC display too.
+// With Screen, the port-taken error names the VNC display too.
 func TestStartPortTakenNamesVNCWithScreen(t *testing.T) {
 	fakeTools(t, map[string]string{
 		"qemu-img":           touchOverlay,
@@ -136,7 +136,28 @@ func TestStartPortTakenNamesVNCWithScreen(t *testing.T) {
 	}
 }
 
-// M4: a comma in a firmware path is refused before anything runs.
+// QEMU leads its own process group, so a Ctrl-C or hangup at brig's
+// terminal reaches brig, which stops it, and never QEMU directly.
+func TestStartQEMUOwnProcessGroup(t *testing.T) {
+	stat := filepath.Join(t.TempDir(), "stat")
+	fakeTools(t, map[string]string{
+		"qemu-img":           touchOverlay,
+		"qemu-system-x86_64": `cat /proc/$$/stat > '` + stat + `'; exit 1`,
+	})
+	New(Config{}).Start(context.Background(), startSpec(filepath.Join(t.TempDir(), "s")))
+	b, err := os.ReadFile(stat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pid (comm) state ppid pgrp ...
+	pid := strings.Fields(string(b))[0]
+	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
+	if len(f) < 3 || f[2] != pid {
+		t.Errorf("QEMU pid %s is in process group %v, want its own", pid, f)
+	}
+}
+
+// A comma in a firmware path is refused before anything runs.
 func TestStartRefusesCommaFirmware(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	fakeTools(t, map[string]string{"qemu-img": `: > '` + marker + `'; exit 1`})
@@ -150,7 +171,7 @@ func TestStartRefusesCommaFirmware(t *testing.T) {
 	}
 }
 
-// M4: UUID and MAC go into QEMU options, so they must be what they say.
+// UUID and MAC go into QEMU options, so they must be what they say.
 func TestValidate(t *testing.T) {
 	fw := Firmware{Code: "/fw/C.fd", Vars: "/fw/V.fd", OpenCore: "/fw/oc.img"}
 	if err := validate(startSpec("/d"), fw); err != nil {
@@ -210,7 +231,7 @@ func fakeGuest(t *testing.T, seconds string, stopTimeout time.Duration) *session
 	return q
 }
 
-// N1: with a live ctx, Stop waits for the guest to end on its own.
+// With a live ctx, Stop waits for the guest to end on its own.
 func TestStopLiveContextWaitsForGuest(t *testing.T) {
 	fakeTools(t, nil)
 	q := fakeGuest(t, "1", 10*time.Second)
@@ -222,7 +243,7 @@ func TestStopLiveContextWaitsForGuest(t *testing.T) {
 	}
 }
 
-// N1: cancelling ctx mid-wait forces the stop: no monitor here, so SIGKILL,
+// Cancelling ctx mid-wait forces the stop: no monitor here, so SIGKILL,
 // promptly rather than after StopTimeout.
 func TestStopCancelMidWaitKills(t *testing.T) {
 	fakeTools(t, nil)
@@ -241,7 +262,7 @@ func TestStopCancelMidWaitKills(t *testing.T) {
 	}
 }
 
-// N1: a cancelled ctx quits QEMU from the monitor when it answers, and never
+// A cancelled ctx quits QEMU from the monitor when it answers, and never
 // tries the guest's shutdown.
 func TestStopCancelledUsesMonitor(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ssh-ran")
@@ -274,7 +295,7 @@ func TestStopCancelledUsesMonitor(t *testing.T) {
 	}
 }
 
-// M7: host paths are absolute (a colon isn't a remote host), and "--"
+// Host paths are absolute (a colon isn't a remote host), and "--"
 // ends scp's options.
 func TestCopyArgs(t *testing.T) {
 	q := &session{admin: "brigadmin", sshPort: 40022, spec: backend.SessionSpec{Dir: "/d", AdminKey: "/k"}}

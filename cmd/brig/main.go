@@ -8,9 +8,20 @@ import (
 
 const usage = `usage: brig <command> [args]
 
-  brig setup              build the prepared 10.9 image (once, and after an upgrade)
-  brig login <login>      store a login on the host: anthropic, chatgpt or openai
-  brig claude [--clone]   run Claude Code in a fresh VM, current folder mounted
+  brig setup                 build the prepared 10.9 image (once, and after an upgrade)
+  brig login <agent|login>   store a login on the host: claude, anthropic, chatgpt or openai
+  brig [flags] claude [args...]   run Claude Code in a fresh VM on this folder
+  brig [flags] codex [args...]    run Codex
+  brig [flags] pi [args...]       run pi
+  brig run [flags] CMD [args...]  run any command, with no network
+
+Flags go before the agent; everything after it goes to the agent unchanged.
+
+  --keep                keep the session dir (overlay and logs) and say where
+  --screen              give the VM a screen, on VNC at the address printed
+  --prompts             keep the agent's own permission prompts on
+  --allow host:port,... let the VM open HTTPS tunnels to these hosts
+  --clone, --forge, --gui   not built yet
 `
 
 func main() {
@@ -23,7 +34,9 @@ func main() {
 		os.Exit(setup(os.Args[2:], os.Stdout, os.Stderr))
 	case "login":
 		os.Exit(runLogin(os.Args[2:], os.Stderr))
+	case "-h", "--help", "help":
+		fmt.Fprint(os.Stdout, usage)
+		os.Exit(0)
 	}
-	fmt.Fprint(os.Stderr, usage)
-	os.Exit(2)
+	os.Exit(runSession(os.Args[1:], os.Stdout, os.Stderr))
 }

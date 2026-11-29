@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -215,7 +216,7 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 
 	tp := time.Now()
 	b := qemu.New(qemu.Config{AdminUser: AdminUser, AgentUser: user, Firmware: fw, BootTimeout: 10 * time.Minute, StopTimeout: 3 * time.Minute})
-	overlay, err := provision(ctx, b, d, filepath.Join(layerBox, boxDisk), key, user, pieces.Pkgs, cache, say, out)
+	overlay, uid, err := provision(ctx, b, d, filepath.Join(layerBox, boxDisk), key, user, pieces.Pkgs, cache, say, out)
 	if err != nil {
 		return err
 	}
@@ -231,7 +232,7 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 	if err := os.Rename(tmp, filepath.Join(dir, PreparedName)); err != nil {
 		return err
 	}
-	m := NewManifest(p, user)
+	m := NewManifest(p, user, uid)
 	m.AdminKey = adminPub(d)
 	if err := WriteManifest(dir, m); err != nil {
 		return err
@@ -343,7 +344,7 @@ func adminKey(ctx context.Context, d paths.Dirs) (string, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return "", err
 	}
-	key := filepath.Join(dir, AdminUser)
+	key := AdminKeyPath(d)
 	if _, err := os.Stat(key); errors.Is(err, os.ErrNotExist) {
 		out, err := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "brig-"+AdminUser, "-f", key).CombinedOutput()
 		if err != nil {
@@ -740,16 +741,16 @@ func run(ctx context.Context, out io.Writer, name string, args ...string) error 
 
 // provision boots disk on an overlay with b, installs pkgs, creates the
 // guest user user, pre-warms and checks the agents as user, and shuts
-// down. It returns the
-// overlay (in a session dir under <State>, which the caller removes).
+// down. It returns the overlay (in a session dir under <State>, which
+// the caller removes) and the user's uid.
 func provision(ctx context.Context, b backend.Backend, d paths.Dirs, disk, key, user string, pkgs []Pin, cache string,
-	say func(string, ...any), out io.Writer) (overlay string, err error) {
+	say func(string, ...any), out io.Writer) (overlay string, uid int, err error) {
 	if err := os.MkdirAll(d.State, 0o700); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	sdir, err := os.MkdirTemp(d.State, "setup-")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	pctx, cancelProxy := context.WithCancel(ctx)
 	var s backend.Session
@@ -770,7 +771,7 @@ func provision(ctx context.Context, b backend.Backend, d paths.Dirs, disk, key, 
 	}()
 	_, connectSock, stop, err := proxy.Serve(pctx, proxy.Config{Allow: SetupHosts, Log: prefixed(out, "brig setup: ")}, sdir)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	stopProxy = stop
 
@@ -783,7 +784,7 @@ func provision(ctx context.Context, b backend.Backend, d paths.Dirs, disk, key, 
 	})
 	if err != nil {
 		s = nil
-		return "", err
+		return "", 0, err
 	}
 
 	sh := func(as, script string, env map[string]string) error {
@@ -798,62 +799,69 @@ func provision(ctx context.Context, b backend.Backend, d paths.Dirs, disk, key, 
 	}
 
 	if err := sh("", "mkdir -p "+guestPkgs, nil); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	proxyURL := fmt.Sprintf("http://%s:%d", proxyGuestIP, proxyGuestPort)
 	warmEnv := map[string]string{"HTTPS_PROXY": proxyURL, "https_proxy": proxyURL}
 	for _, x := range pkgs {
 		say("copying %s", x.Asset)
 		if err := s.CopyIn(ctx, filepath.Join(cache, x.Asset), guestPkgs+"/"+x.Asset); err != nil {
-			return "", err
+			return "", 0, err
 		}
 	}
 	for _, x := range pkgs {
 		if err := sh("root", installScript(x.Asset), nil); err != nil {
-			return "", err
+			return "", 0, err
 		}
 		if after, ok := afterInstall[x.Name]; ok {
 			say("after %s, through the setup-only allowlist", x.Name)
 			if err := sh("root", after, warmEnv); err != nil {
-				return "", err
+				return "", 0, err
 			}
 		}
 	}
 	if err := sh("root", "rm -rf "+guestPkgs, nil); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	say("creating the guest user %s", user)
 	if err := sh("root", userScript(user), nil); err != nil {
-		return "", err
+		return "", 0, err
+	}
+	var idOut bytes.Buffer
+	if code, err := s.Exec(ctx, backend.ExecSpec{Argv: []string{"id", "-u", user}, Stdout: &idOut, Stderr: out}); err != nil || code != 0 {
+		return "", 0, fmt.Errorf("image: id -u %s in the guest: exit %d, %v", user, code, err)
+	}
+	if uid, err = strconv.Atoi(strings.TrimSpace(idOut.String())); err != nil || uid <= 0 {
+		return "", 0, fmt.Errorf("image: id -u %s in the guest printed %q, not a uid", user, idOut.String())
 	}
 	say("pre-warming the agents as %s, through the setup-only allowlist", user)
 	for _, c := range agentChecks {
 		if err := sh(user, c, warmEnv); err != nil {
-			return "", err
+			return "", 0, err
 		}
 	}
 	say("turning the agents' update checks off")
 	if err := sh("root", offlineScript(user), nil); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	stopProxy()
 	cancelProxy()
 	say("checking every agent and tool runs with the network cut")
 	for _, c := range append(slices.Clone(agentChecks), toolChecks...) {
 		if err := sh(user, c, nil); err != nil {
-			return "", err
+			return "", 0, err
 		}
 	}
 	if err := sh("", "dsmemberutil checkmembership -U "+user+" -G admin | grep -qx 'user is not a member of the group'", nil); err != nil {
-		return "", fmt.Errorf("image: %s is in the admin group: %w", user, err)
+		return "", 0, fmt.Errorf("image: %s is in the admin group: %w", user, err)
 	}
 	say("shutting the guest down")
 	stopping := s
 	s = nil // stopped here, not again on failure
 	if err := stopping.Stop(context.WithoutCancel(ctx)); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return filepath.Join(sdir, "overlay.qcow2"), nil
+	return filepath.Join(sdir, "overlay.qcow2"), uid, nil
 }
 
 func orAdmin(u string) string {

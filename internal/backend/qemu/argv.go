@@ -16,7 +16,10 @@ import (
 const CPU = "SandyBridge,vendor=GenuineIntel,-x2apic,-tsc-deadline,enforce"
 
 // MountOptions mount the workspace over a guestfwd (measured in Task 1 S2).
-const MountOptions = "vers=3,tcp,port=2049,mountport=2049,nolocks,locallocks"
+// locallocks gives flock and fcntl locks within the guest, which SQLite
+// and codex need; with nolocks beside it 10.9 refuses every lock
+// (ENOTSUP, measured in Task 8).
+const MountOptions = "vers=3,tcp,port=2049,mountport=2049,locallocks"
 
 const (
 	defaultCPUs  = 2
