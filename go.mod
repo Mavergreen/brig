@@ -10,4 +10,4 @@ require (
 	golang.org/x/sys v0.24.0
 )
 
-require github.com/cyphar/filepath-securejoin v0.2.5 // indirect
+require github.com/cyphar/filepath-securejoin v0.2.5
