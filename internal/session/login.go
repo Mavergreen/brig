@@ -50,6 +50,9 @@ func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
 				if k, err = creds.Kind(d, a.Key); err != nil {
 					return nil, err
 				}
+				if err := checkSaved(d, p, a.Key, k); err != nil {
+					return nil, err
+				}
 			}
 			kinds[a.Key] = k
 		}
@@ -84,10 +87,42 @@ func pickLogin(d paths.Dirs, p preset.Preset) (*login, error) {
 	return nil, fmt.Errorf("%s has no login on this host; run one of: %s", p.Name, strings.Join(cmds, ", "))
 }
 
+// checkSaved refuses a saved token or key not of its account's shape, so
+// a mangled paste is never sent as whatever kind its first
+// bytes suggest. The fix is brig login <preset> when the preset takes
+// one login, else the account's.
+func checkSaved(d paths.Dirs, p preset.Preset, key, kind string) error {
+	if kind == creds.KindOAuth {
+		return nil
+	}
+	v, err := creds.Load(d, key)
+	if err != nil {
+		return err
+	}
+	if err := creds.CheckLogin(key, v); err != nil {
+		fix := key
+		if single(p) {
+			fix = p.Name
+		}
+		return fmt.Errorf("the saved %s login %v; run brig login %s again", key, err, fix)
+	}
+	return nil
+}
+
+// single says whether every way p signs in uses one login.
+func single(p preset.Preset) bool {
+	for _, a := range p.Auth {
+		if a.Key != p.Auth[0].Key {
+			return false
+		}
+	}
+	return true
+}
+
 // farFuture is a placeholder JWT's expiry: never, for the session.
 var farFuture = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// openAIAuth is the ChatGPT tokens' claim holding the account (S1).
+// openAIAuth is the ChatGPT tokens' claim holding the account.
 const openAIAuth = "https://api.openai.com/auth"
 
 // wire is l's proxy route with the real credential (or the source that

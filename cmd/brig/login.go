@@ -94,6 +94,11 @@ func login(d paths.Dirs, args []string, in io.Reader, tty bool, stderr io.Writer
 	if strings.HasPrefix(strings.TrimSpace(secret), "{") {
 		return fail(fmt.Errorf("the %s login is a token or an API key, not JSON", key))
 	}
+	// The account's shape, before anything is saved; never quoting it.
+	if err := creds.CheckLogin(key, secret); err != nil {
+		fmt.Fprintf(stderr, "brig login: the %s login %v; nothing was saved\n", key, err)
+		return 1
+	}
 	if err := creds.Save(d, key, secret); err != nil {
 		return fail(err)
 	}
@@ -107,7 +112,7 @@ func login(d paths.Dirs, args []string, in io.Reader, tty bool, stderr io.Writer
 
 // presetKey is the one login a preset uses, which `brig login <preset>`
 // stores; or, when there is not exactly one, "" and a line saying what
-// to do instead (Ruling R30).
+// to do instead.
 func presetKey(p preset.Preset) (key, advice string) {
 	if p.Mode == preset.Fallback {
 		return "", "brig login: " + p.Name + " keeps no login on the host: you sign in inside each session.\n"

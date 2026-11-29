@@ -321,7 +321,11 @@ func (e *env) sessionDirs() []string {
 	return names
 }
 
-const fakeToken = "sk-ant-oat01-REALSECRET-0123456789abcdef"
+// Fakes of a real login's shape (R36).
+var (
+	fakeToken = "sk-ant-oat01-REALSECRET-" + strings.Repeat("0123456789abcdef", 6)[:84]
+	fakeKey   = "sk-proj-REALSECRET-" + strings.Repeat("0123456789abcdef", 4)[:45]
+)
 
 func (e *env) saveClaudeToken() {
 	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken); err != nil {
@@ -659,7 +663,7 @@ func TestPromptsFlagDropsSkip(t *testing.T) {
 
 func TestPromptsFlagPiWarns(t *testing.T) {
 	e := newEnv(t)
-	if err := creds.Save(e.d, preset.KeyOpenAI, "sk-proj-REALSECRET-0123456789"); err != nil {
+	if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
 		t.Fatal(err)
 	}
 	o := e.options(e.get("pi"))
@@ -916,7 +920,7 @@ func TestSettingsSymlinkToCredentialExcluded(t *testing.T) {
 // read-only.
 func TestPrewarmLinks(t *testing.T) {
 	e := newEnv(t)
-	if err := creds.Save(e.d, preset.KeyOpenAI, "sk-proj-REALSECRET-0123456789"); err != nil {
+	if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
 		t.Fatal(err)
 	}
 	hist := filepath.Join(e.d.State, "history", "codex")
@@ -1031,7 +1035,7 @@ func TestChatGPTLoginSwapped(t *testing.T) {
 // when a Claude subscription is billed as extra usage.
 func TestPiPicksLoginByKind(t *testing.T) {
 	e := newEnv(t)
-	if err := creds.Save(e.d, preset.KeyOpenAI, "sk-proj-REALSECRET-0123456789"); err != nil {
+	if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.run(e.options(e.get("pi"))); err != nil {
@@ -1196,5 +1200,32 @@ func TestSharedSourceLogOutlivesFirstSession(t *testing.T) {
 	defer sources.Unlock()
 	if len(sources.m) != 0 {
 		t.Error("the last release left the source registered")
+	}
+}
+
+// R36: a stored login of the wrong shape (a truncated paste, escape
+// codes) is refused at the start with the brig login fix, never sent as
+// whatever kind its first bytes suggest.
+func TestSessionRefusesAMisshapenLogin(t *testing.T) {
+	e := newEnv(t)
+	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken[:93]); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.run(e.options(e.claude()))
+	if err == nil || !strings.Contains(err.Error(), "looks truncated: 93 characters") || !strings.Contains(err.Error(), "brig login claude") {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Contains(err.Error(), "REALSECRET") {
+		t.Errorf("the refusal shows the secret: %v", err)
+	}
+	if len(e.b.specs) != 0 {
+		t.Error("a VM started")
+	}
+	// pi names the account's own login command.
+	if err := creds.Save(e.d, preset.KeyAnthropic, "sk-proj-"+fakeToken[13:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(e.options(e.get("pi"))); err == nil || !strings.Contains(err.Error(), "brig login anthropic") {
+		t.Fatalf("pi: %v", err)
 	}
 }
