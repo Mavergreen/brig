@@ -956,6 +956,45 @@ func TestCloneSessionReturnsBranch(t *testing.T) {
 	}
 }
 
+// A --clone session is marked kept from when its clone is made until
+// its work is back, so a brig that dies mid-session leaves the work for
+// the sweep to keep; once the work is back, the dir goes as usual.
+func TestCloneKeptUntilItsWorkIsBack(t *testing.T) {
+	e := newEnv(t)
+	e.gitRepo()
+	kept := map[string]bool{}
+	e.b.agent = func(ctx context.Context, x backend.ExecSpec) (int, error) {
+		_, err := os.Stat(filepath.Join(e.b.specs[0].Dir, keepFile))
+		kept["running"] = err == nil
+		return 0, nil
+	}
+	ret := deps.cloneReturn
+	deps.cloneReturn = func(folder, work, branch string) (string, error) {
+		_, err := os.Stat(filepath.Join(e.b.specs[0].Dir, keepFile))
+		kept["returning"] = err == nil
+		return ret(folder, work, branch)
+	}
+	o := e.options(preset.Run(nil), "true")
+	o.Clone = true
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	if !kept["running"] || !kept["returning"] {
+		t.Errorf("the clone was not marked kept: %v", kept)
+	}
+	if len(e.sessionDirs()) != 0 {
+		t.Errorf("session dirs left after the work came back: %v", e.sessionDirs())
+	}
+	// with --keep the dir stays after a good return
+	o.Keep = true
+	if _, err := e.run(o); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sessionDirs()) != 1 {
+		t.Errorf("--keep --clone left %v", e.sessionDirs())
+	}
+}
+
 func TestCloneRefusedOutsideGit(t *testing.T) {
 	e := newEnv(t)
 	e.t.Setenv("HOME", e.home)

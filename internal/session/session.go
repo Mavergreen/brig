@@ -20,7 +20,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +31,7 @@ import (
 	"github.com/Mavergreen/brig/internal/hostcheck"
 	"github.com/Mavergreen/brig/internal/image"
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/pidfile"
 	"github.com/Mavergreen/brig/internal/preset"
 	"github.com/Mavergreen/brig/internal/proxy"
 	"github.com/Mavergreen/brig/internal/workspace"
@@ -293,6 +293,11 @@ func (s *session) run(ctx context.Context) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		// Kept until its work is back: a brig that dies before then
+		// leaves the clone, and the sweep keeps it.
+		if err := os.WriteFile(filepath.Join(s.dir, keepFile), nil, 0o600); err != nil {
+			return 1, err
+		}
 		if note != "" {
 			s.say("--clone: %s", note)
 		}
@@ -525,18 +530,21 @@ func (s *session) stopVM() {
 }
 
 // giveBack returns the clone's work to the folder as a branch. If that
-// fails the session dir is kept, so no work is lost: finish leaves it,
-// and the sweep does too.
+// fails the session dir stays kept, so no work is lost: finish leaves it,
+// and the sweep does too. Once it is back, the dir is no longer kept
+// (unless --keep).
 func (s *session) giveBack(folder, work, branch string) {
 	msg, err := deps.cloneReturn(folder, work, branch)
 	if err != nil {
 		s.returnErr = err
-		os.WriteFile(filepath.Join(s.dir, keepFile), nil, 0o600)
 		s.say("could not bring the session's work back: %v", err)
 		s.say("the work is kept in %s", filepath.Join(s.dir, "clone"))
 		return
 	}
 	s.say("%s", msg)
+	if !s.o.Keep {
+		s.report("unmarking the returned clone", removeIfThere(filepath.Join(s.dir, keepFile)))
+	}
 }
 
 // finish discards the session dir, or says where it is kept.
@@ -600,7 +608,7 @@ func newSessionDir(d paths.Dirs, keep bool) (id, dir string, err error) {
 		if err != nil {
 			return "", "", err
 		}
-		werr := os.WriteFile(filepath.Join(dir, brigPIDFile), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+		werr := pidfile.Record(filepath.Join(dir, brigPIDFile))
 		if werr == nil && keep {
 			werr = os.WriteFile(filepath.Join(dir, keepFile), nil, 0o600)
 		}
