@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/pidfile"
 )
 
 // startOwn starts a process this test owns, in a process group of its
@@ -90,5 +92,117 @@ func TestSweepKillsOnlyItsOwnQEMU(t *testing.T) {
 		if _, err := os.Stat(paths.Session(d, id)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s: %v", id, err)
 		}
+	}
+}
+
+// A dead brig's --clone work is never swept: the clone is marked kept
+// from the moment it is made, and the sweep says where it is.
+func TestSweepKeepsADeadBrigsClone(t *testing.T) {
+	d := paths.Dirs{State: shortTemp(t)}
+	dir := staleDir(t, d, "20200101-000000-333333", deadPID(t))
+	os.MkdirAll(filepath.Join(dir, "clone"), 0o700)
+	os.WriteFile(filepath.Join(dir, "clone", "work.txt"), []byte("hours of it"), 0o600)
+	os.WriteFile(filepath.Join(dir, keepFile), nil, 0o600)
+	var said []string
+	sweep(d, func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) })
+	if b, err := os.ReadFile(filepath.Join(dir, "clone", "work.txt")); err != nil || string(b) != "hours of it" {
+		t.Fatalf("the clone's work is gone: %v", err)
+	}
+	if out := strings.Join(said, "\n"); !strings.Contains(out, filepath.Join(dir, "clone")) {
+		t.Errorf("the sweep doesn't say where the work is:\n%s", out)
+	}
+}
+
+// A brig.pid whose PID is alive but now another process's (its start
+// time differs) is a dead brig's.
+func TestSweepSeesAReusedBrigPID(t *testing.T) {
+	d := paths.Dirs{State: shortTemp(t)}
+	dir := staleDir(t, d, "20200101-000000-444444", deadPID(t))
+	os.WriteFile(filepath.Join(dir, brigPIDFile), []byte(fmt.Sprintf("%d 1\n", os.Getpid())), 0o600)
+	sweep(d, func(string, ...any) {})
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a session whose brig PID was reused is not swept: %v", err)
+	}
+}
+
+// brig setup's own dirs, <State>/setup-*, are swept as sessions are: a
+// dead setup's QEMU is killed when its command line names that dir's
+// pidfile, and the dir goes; a live setup's is left alone.
+func TestSweepSetupDirs(t *testing.T) {
+	d := paths.Dirs{State: shortTemp(t)}
+	dead := filepath.Join(d.State, "setup-1234")
+	live := filepath.Join(d.State, "setup-5678")
+	for _, dir := range []string{dead, live} {
+		os.MkdirAll(dir, 0o700)
+	}
+	pf := filepath.Join(dead, "qemu.pid")
+	q := startOwn(t, "/bin/sh", "-c", "sleep 30; :", "-pidfile", pf)
+	os.WriteFile(filepath.Join(dead, brigPIDFile), []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o600)
+	os.WriteFile(pf, []byte(fmt.Sprintf("%d\n", q.Process.Pid)), 0o600)
+	os.WriteFile(filepath.Join(live, brigPIDFile), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+
+	var said []string
+	sweep(d, func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) })
+	for deadline := time.Now().Add(5 * time.Second); !zombieOrGone(q.Process.Pid); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the dead setup's QEMU was not killed")
+		}
+	}
+	if _, err := os.Stat(dead); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the dead setup's dir is left: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Errorf("a live setup's dir went: %v", err)
+	}
+	if out := strings.Join(said, "\n"); !strings.Contains(out, "setup-1234") || strings.Contains(out, "setup-5678") {
+		t.Errorf("reports:\n%s", out)
+	}
+}
+
+// A setup whose brig was SIGKILLed leaves packer running, leading its own
+// process group (its plugins and its QEMU in it). The sweep kills that
+// group, once the recorded PID is still the packer that started then and
+// leads its group; a PID that is now anything else is left alone.
+func TestSweepKillsADeadSetupsPacker(t *testing.T) {
+	d := paths.Dirs{State: shortTemp(t)}
+	bin := t.TempDir()
+	fake := filepath.Join(bin, "packer")
+	if err := os.Symlink("/bin/sh", fake); err != nil {
+		t.Fatal(err)
+	}
+	dead := filepath.Join(d.State, "setup-1111")
+	other := filepath.Join(d.State, "setup-2222")
+	for _, dir := range []string{dead, other} {
+		os.MkdirAll(dir, 0o700)
+		os.WriteFile(filepath.Join(dir, brigPIDFile), []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o600)
+	}
+	childFile := filepath.Join(bin, "child")
+	pk := startOwn(t, fake, "-c", "sleep 30 & echo $! > "+childFile+"; wait")
+	var child int
+	for deadline := time.Now().Add(5 * time.Second); child == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the fake packer started no child")
+		}
+		b, _ := os.ReadFile(childFile)
+		child, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	if err := pidfile.RecordPID(filepath.Join(dead, pidfile.PackerFile), pk.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	notPacker := startOwn(t, "/bin/sh", "-c", "sleep 30; :")
+	pidfile.RecordPID(filepath.Join(other, pidfile.PackerFile), notPacker.Process.Pid)
+
+	var said []string
+	sweep(d, func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) })
+	for deadline := time.Now().Add(5 * time.Second); !zombieOrGone(pk.Process.Pid) || !zombieOrGone(child); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the dead setup's packer group was not killed")
+		}
+	}
+	if zombieOrGone(notPacker.Process.Pid) {
+		t.Error("a process that isn't packer was killed")
+	}
+	if out := strings.Join(said, "\n"); !strings.Contains(out, "packer") {
+		t.Errorf("reports:\n%s", out)
 	}
 }

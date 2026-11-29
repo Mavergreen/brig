@@ -90,3 +90,13 @@ func TestDrawIdentityAvoidsLiveMACs(t *testing.T) {
 		t.Errorf("the session's MAC record is %q", b)
 	}
 }
+
+// DrawIdentity makes <state> when no brig dir exists yet.
+func TestDrawIdentityOnAFreshHost(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state", "brig")
+	dir := filepath.Join(t.TempDir(), "vm")
+	os.MkdirAll(dir, 0o700)
+	if _, mac, err := DrawIdentity(state, dir); err != nil || mac == "" {
+		t.Fatalf("DrawIdentity on a fresh host: %q, %v", mac, err)
+	}
+}

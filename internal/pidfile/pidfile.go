@@ -37,9 +37,15 @@ func read(p string) (pid int, start string) {
 	return n, start
 }
 
+// PackerFile names, in a setup dir, the record of the packer brig setup
+// runs, which leads its own process group.
+const PackerFile = "packer.pid"
+
 // Record writes this process's PID and start time to p.
-func Record(p string) error {
-	pid := os.Getpid()
+func Record(p string) error { return RecordPID(p, os.Getpid()) }
+
+// RecordPID writes pid and its start time to p.
+func RecordPID(p string, pid int) error {
 	return os.WriteFile(p, []byte(strconv.Itoa(pid)+" "+startTime(pid)+"\n"), 0o600)
 }
 

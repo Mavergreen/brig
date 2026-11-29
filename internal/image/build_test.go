@@ -9,14 +9,19 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/pidfile"
+	"github.com/Mavergreen/brig/pins"
 )
 
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -216,5 +221,81 @@ func TestCheckCachePath(t *testing.T) {
 	long := paths.Dirs{Data: "/home/someone-with-a-long-name/.local/share/brig"}
 	if err := checkCachePath(long); err == nil {
 		t.Errorf("%s: accepted", long.Data)
+	}
+}
+
+// A current image needs none of setup's tools: Build looks for it before
+// it checks for packer and the rest, and a stale one is checked.
+func TestBuildChecksSetupToolsOnlyWhenStale(t *testing.T) {
+	d := testDirs(t)
+	real, err := LoadPins(bytes.NewReader(pins.Products))
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := slices.Clone(real)
+	moved[len(moved)-1].Tag += "-next"
+	fakeImage(t, d, real)
+	saved := lookPath
+	defer func() { lookPath = saved }()
+	var asked []string
+	lookPath = func(name string) (string, error) {
+		asked = append(asked, name)
+		if name == "packer" {
+			return "", errors.New("not found")
+		}
+		return "/usr/bin/" + name, nil
+	}
+	savedHost := checkHost
+	defer func() { checkHost = savedHost }()
+	checkHost = func() error { return nil }
+	var out strings.Builder
+	if err := Build(context.Background(), d, real, testUser, &out); err != nil {
+		t.Fatalf("a current image: %v", err)
+	}
+	if slices.Contains(asked, "packer") || !strings.Contains(out.String(), "already current") {
+		t.Errorf("asked for %v; said %q", asked, out.String())
+	}
+	if err := Build(context.Background(), d, moved, testUser, &out); err == nil || !strings.Contains(err.Error(), "packer") {
+		t.Errorf("a stale image without packer: %v", err)
+	}
+}
+
+// While packer runs, setup's dir records it, PID and start time, for the
+// sweep after a brig setup that was SIGKILLed; the record goes when
+// packer does.
+func TestPackerRecordedWhileItRuns(t *testing.T) {
+	bin, rec := t.TempDir(), t.TempDir()
+	script := "#!/bin/sh\ncp '" + filepath.Join(rec, pidfile.PackerFile) + "' '" + filepath.Join(rec, "seen") + "'\necho $$ > '" + filepath.Join(rec, "me") + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "packer"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	k := &packer{d: testDirs(t), out: io.Discard, rec: rec}
+	if err := k.run(context.Background(), rec, "version"); err != nil {
+		t.Fatal(err)
+	}
+	seen, _ := os.ReadFile(filepath.Join(rec, "seen"))
+	me, _ := os.ReadFile(filepath.Join(rec, "me"))
+	f := strings.Fields(string(seen))
+	if len(f) != 2 || f[0] != strings.TrimSpace(string(me)) {
+		t.Fatalf("recorded %q while packer %q ran", seen, me)
+	}
+	if _, err := os.Stat(filepath.Join(rec, pidfile.PackerFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the record outlived packer: %v", err)
+	}
+}
+
+// On a fresh host no brig dir exists yet: setup's dir makes its parent.
+func TestSetupDirOnAFreshHost(t *testing.T) {
+	d := paths.Dirs{State: filepath.Join(t.TempDir(), "state", "brig")}
+	dir, err := setupDir(d)
+	if err != nil {
+		t.Fatalf("setupDir on a fresh host: %v", err)
+	}
+	if fi, err := os.Stat(d.State); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("state dir %v, %v", fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "brig.pid")); err != nil {
+		t.Error(err)
 	}
 }

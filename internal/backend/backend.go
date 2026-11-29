@@ -130,6 +130,9 @@ var newIdentity = NewIdentity
 // dir. A lock on <state>/mac.lock makes the draw and the record one step
 // for every brig process, so concurrent VMs never share a MAC.
 func DrawIdentity(state, dir string, avoid ...string) (uuid, mac string, err error) {
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return "", "", err
+	}
 	f, err := os.OpenFile(filepath.Join(state, "mac.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return "", "", err

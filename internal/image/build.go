@@ -28,10 +28,11 @@ import (
 	"github.com/Mavergreen/brig/internal/backend/qemu"
 	"github.com/Mavergreen/brig/internal/hostcheck"
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/pidfile"
 	"github.com/Mavergreen/brig/internal/proxy"
 )
 
-// AdminUser is the guest's admin (the plan's Global Constraints). The
+// AdminUser is the guest's admin. The
 // non-admin guest user takes the host user's name (HostGuestUser).
 const AdminUser = "brigadmin"
 
@@ -40,8 +41,9 @@ const AdminUser = "brigadmin"
 // launcher downloads its upstream on first run (as the guest user), and
 // longboat's `sdk install 10.9` (afterInstall, as root) downloads the
 // 10.9 SDK clang22 needs from github.com and release-assets, so trimming
-// either breaks clang22's install too. MEASURED by brig setup on 2026-11-28 (the proxy logs each tunnel);
-// Task 1 S1 saw the same hosts. Sessions never get these.
+// either breaks clang22's install too. MEASURED by brig setup on
+// 2026-11-28 (the proxy logs each tunnel), the same hosts the first
+// measurements saw. Sessions never get these.
 var SetupHosts = []string{
 	"downloads.claude.ai:443",                  // claude: the upstream binary
 	"github.com:443",                           // codex: the Mavergreen codex-builds release; longboat: the 10.9 SDK
@@ -50,7 +52,7 @@ var SetupHosts = []string{
 	"registry.npmjs.org:443",                   // pi: npm ci of its dependencies
 }
 
-// Guest addresses of the build guest's proxy (the plan's fixed table).
+// Guest addresses of the build guest's proxy.
 const (
 	proxyGuestIP   = "10.0.2.100"
 	proxyGuestPort = 3128
@@ -64,6 +66,13 @@ const (
 	ocImage  = "opencore.img"
 )
 
+// lookPath finds setup's tools; checkHost is the session host check,
+// which setup needs too. Tests replace both.
+var (
+	lookPath  = exec.LookPath
+	checkHost = func() error { return hostcheck.Check(hostcheck.Root("/"), exec.LookPath) }
+)
+
 // Build makes the prepared image for p under Dir(d, p):
 //
 //  1. checks the host;
@@ -75,8 +84,9 @@ const (
 //  5. boots the layer on a writable overlay through the qemu backend;
 //  6. installs every .pkg pin, creates the guest user (named after the
 //     host user, as Lima does), pre-warms each agent as that user
-//     through the setup-only allowlist, turns their update checks off, and checks each runs with the network cut; the
-//     fixed resolution goes into brig's own copy of opencore.img;
+//     through the setup-only allowlist, turns their update checks off,
+//     and checks each runs with the network cut; the fixed resolution
+//     goes into brig's own copy of opencore.img;
 //  7. shuts down, converts the overlay and its box into one standalone
 //     prepared.qcow2;
 //  8. boots that on a new overlay to its login window, saves the RAM to
@@ -93,7 +103,7 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 	say := func(format string, args ...any) {
 		fmt.Fprintf(out, "brig setup: "+format+"\n", args...)
 	}
-	if err := hostcheck.Check(hostcheck.Root("/"), exec.LookPath); err != nil {
+	if err := checkHost(); err != nil {
 		return err
 	}
 	pieces, err := Roles(p)
@@ -114,7 +124,7 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 		say("the prepared image is already current: %s", img)
 		return nil
 	}
-	if err := hostcheck.CheckSetup(exec.LookPath); err != nil {
+	if err := hostcheck.CheckSetup(lookPath); err != nil {
 		return err
 	}
 	if err := checkCachePath(d); err != nil {
@@ -160,7 +170,13 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 		return err
 	}
 	defer unlockBoxes()
-	pk := &packer{d: d, out: out}
+	// packer's setup dir records it while it runs (see packer.run).
+	pdir, err := setupDir(d)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(pdir)
+	pk := &packer{d: d, out: out, rec: pdir}
 	if err := pk.installPlugin(ctx, filepath.Join(cache, pieces.Plugin.Asset), work); err != nil {
 		return err
 	}
@@ -262,11 +278,11 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 // identity on a new overlay, waits for the guest to be idle at the login
 // window with nobody logged in, saves its RAM to dir/booted.state and
 // keeps the overlay, never written again, as dir/booted.qcow2: a session
-// resumes the one on a fresh overlay over the other (R41). On failure it
+// resumes the one on a fresh overlay over the other. On failure it
 // leaves neither.
 func saveBooted(ctx context.Context, b backend.Backend, d paths.Dirs, dir, key string, say func(string, ...any)) (booted *Booted, err error) {
 	state, disk := filepath.Join(dir, BootedState), filepath.Join(dir, BootedDisk)
-	sdir, err := os.MkdirTemp(d.State, "setup-")
+	sdir, err := setupDir(d)
 	if err != nil {
 		return nil, err
 	}
@@ -540,6 +556,7 @@ func varArgs(kv ...string) []string {
 type packer struct {
 	d   paths.Dirs
 	out io.Writer
+	rec string // a setup dir, where packer is recorded while it runs
 }
 
 func (k *packer) env() []string {
@@ -594,6 +611,17 @@ func (k *packer) run(ctx context.Context, dir string, args ...string) error {
 		return err
 	}
 	pgid := c.Process.Pid
+	// The record lets the sweep kill packer's group after a brig setup
+	// that was SIGKILLed, which no deferred kill here survives.
+	rec := filepath.Join(k.rec, pidfile.PackerFile)
+	if k.rec != "" {
+		if err := pidfile.RecordPID(rec, pgid); err != nil {
+			syscall.Kill(-pgid, syscall.SIGKILL)
+			c.Wait()
+			return err
+		}
+		defer os.Remove(rec)
+	}
 	err := c.Wait()
 	// Best effort: whatever of packer's group outlived it (a plugin's
 	// firmware build) goes too. pgid is the one packer was started with,
@@ -840,7 +868,7 @@ func firstPartitionOffset(img string) (int64, error) {
 }
 
 // setOpenCoreResolution rewrites EFI/OC/config.plist in the OpenCore
-// image with mtools (Task 1 S4).
+// image with mtools.
 func setOpenCoreResolution(ctx context.Context, img, res string) error {
 	off, err := firstPartitionOffset(img)
 	if err != nil {
@@ -883,6 +911,24 @@ func run(ctx context.Context, out io.Writer, name string, args ...string) error 
 	return nil
 }
 
+// setupDir makes a <State>/setup-* dir for one of setup's VMs and records
+// brig's PID there first, so a later brig's sweep can tell a dead setup's
+// dir (and its QEMU) from a live one's.
+func setupDir(d paths.Dirs) (string, error) {
+	if err := os.MkdirAll(d.State, 0o700); err != nil { // a fresh host has none yet
+		return "", err
+	}
+	dir, err := os.MkdirTemp(d.State, "setup-")
+	if err != nil {
+		return "", err
+	}
+	if err := pidfile.Record(filepath.Join(dir, "brig.pid")); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
 // provision boots disk on an overlay with b, installs pkgs, creates the
 // guest user user, pre-warms and checks the agents as user, and shuts
 // down. It returns the overlay (in a session dir under <State>, which
@@ -892,7 +938,7 @@ func provision(ctx context.Context, b backend.Backend, d paths.Dirs, disk, key, 
 	if err := os.MkdirAll(d.State, 0o700); err != nil {
 		return "", 0, err
 	}
-	sdir, err := os.MkdirTemp(d.State, "setup-")
+	sdir, err := setupDir(d)
 	if err != nil {
 		return "", 0, err
 	}

@@ -74,3 +74,7 @@ func runSession(args []string, stdout, stderr io.Writer) int {
 	}
 	return code
 }
+
+// sweepStale reports and clears what a dead brig left in its own session
+// and setup dirs.
+func sweepStale(d paths.Dirs, w io.Writer) { session.Sweep(d, w) }

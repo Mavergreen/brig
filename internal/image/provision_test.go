@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Mavergreen/brig/internal/backend"
+	"github.com/Mavergreen/brig/internal/pidfile"
 )
 
 // fakeBackend records what provision does to its one session, and what
@@ -101,6 +102,14 @@ func TestProvisionKeepsTheOverlayOnSuccess(t *testing.T) {
 	}
 	if _, err := os.Stat(b.spec.Dir); err != nil {
 		t.Fatalf("session dir gone: %v", err)
+	}
+	// brig records itself there first, so a sweep can tell a dead setup's
+	// dir from a live one's.
+	if pid, ok := pidfile.Running(filepath.Join(b.spec.Dir, "brig.pid")); !ok || pid != os.Getpid() {
+		t.Errorf("the setup dir's brig.pid: %d, %v", pid, ok)
+	}
+	if !strings.HasPrefix(filepath.Base(b.spec.Dir), "setup-") {
+		t.Errorf("setup dir %s is not <State>/setup-*", b.spec.Dir)
 	}
 	var asUser bool
 	for _, u := range b.users {
