@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -148,8 +149,56 @@ func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 			syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 			<-r.done
 		}
+		// A job the shell hung up on as it exited can still be writing
+		// its record in home; let the session's last process go before
+		// t.TempDir removes home.
+		waitSessionGone(t, r.cmd.Process.Pid)
 	})
 	return r
+}
+
+// sessionMembers is the pids whose session is sid, read from /proc.
+func sessionMembers(sid int) []int {
+	var pids []int
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		// after "(comm)": state ppid pgrp session
+		s := string(b)
+		f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
+		if len(f) > 3 && f[3] == strconv.Itoa(sid) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// waitSessionGone waits up to 5s for every process of the shell's
+// session to exit; what is left then is killed and the test fails.
+func waitSessionGone(t *testing.T, sid int) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		left := sessionMembers(sid)
+		if len(left) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			for _, pid := range left {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+			t.Errorf("session %d still had processes %v after 5s", sid, left)
+			time.Sleep(200 * time.Millisecond)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // enterIfRunning presses Enter if the shell hasn't exited a moment
