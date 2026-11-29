@@ -77,6 +77,7 @@ type shellRun struct {
 	home    string
 	status  string
 	rc      string
+	bash    string
 	cmd     *exec.Cmd
 	done    chan struct{}
 	waitErr error
@@ -87,10 +88,19 @@ func startShell(t *testing.T, keys string, command ...string) *shellRun {
 	return startShellFor(t, testID, keys, command...)
 }
 
+// testBash is the bash the shell tests run: $BRIG_TEST_BASH (another
+// version, as a guest or a CI runner has it), else the one on PATH.
+func testBash() (string, error) {
+	if b := os.Getenv("BRIG_TEST_BASH"); b != "" {
+		return b, nil
+	}
+	return exec.LookPath("bash")
+}
+
 // startShellFor starts the shell with runEnv set to id ("": unset).
 func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 	t.Helper()
-	bash, err := exec.LookPath("bash")
+	bash, err := testBash()
 	if err != nil {
 		t.Skip("no bash")
 	}
@@ -103,7 +113,7 @@ func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PS1='P$ '\nexport PS1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := &shellRun{t: t, out: &syncBuf{}, home: home, status: filepath.Join(home, "status"), done: make(chan struct{})}
+	r := &shellRun{t: t, bash: bash, out: &syncBuf{}, home: home, status: filepath.Join(home, "status"), done: make(chan struct{})}
 	r.rc = filepath.Join(t.TempDir(), "login")
 	if err := os.WriteFile(r.rc, []byte("set +o posix\n. ~/.bash_profile\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -330,7 +340,7 @@ func TestLoginShellOnce(t *testing.T) {
 	i := r.waitOut(0, "RAN-COMMAND")
 	r.send("\x1a")
 	i = r.waitOut(i, "P$ ")
-	r.send("bash " + strings.Join(r.login(), " ") + "\n")
+	r.send(r.bash + " " + strings.Join(r.login(), " ") + "\n")
 	i = r.waitOut(i, "P$ ")
 	r.send("echo inner-$((1+1))-${" + runEnv + "-unset}; exit\n")
 	i = r.waitOut(i, "inner-2-unset")

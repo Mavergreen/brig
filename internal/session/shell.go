@@ -69,8 +69,8 @@ func shellScript(home, id, work, exitFile, keys string, argv []string) string {
 // runScript is runFile: in the work dir, with the host's editing keys,
 // the command runs as the shell's first job (%1), before its first
 // prompt (PROMPT_COMMAND: bash runs its startup files without job
-// control, so a command run from one couldn't be stopped; and bash,
-// 3.2 and 5 alike, doesn't say a job stopped there, so jobs does).
+// control, so a command run from one couldn't be stopped; and bash
+// 3.2 to 5.2 doesn't say a job stopped there, so brig does).
 //
 // Before each later prompt, __brig_done looks at it: once it has
 // recorded a status, or has died without one (killed outright: the
@@ -130,7 +130,16 @@ __brig_done() {
 	for _, a := range argv {
 		words = append(words, word(a))
 	}
-	b.WriteString("__brig_run() {\n\tPROMPT_COMMAND=__brig_done\n\t" + strings.Join(words, " ") + "\n\t__brig_jobs -p %1\n\t__brig_pid=$(cat \"$__brig_status.jobs\")\n\t__brig_done\n\tjobs %1\n}\n")
+	// The stop is told once: bash 5.3 says it itself, 3.2 to 5.2 don't,
+	// so __brig_run tells it only if jobs -n (not yet told) has it.
+	b.WriteString("__brig_run() {\n\tPROMPT_COMMAND=__brig_done\n\t" + strings.Join(words, " ") + "\n" + `	__brig_jobs -n
+	__brig_stop=$(cat "$__brig_status.jobs")
+	__brig_jobs -p %1
+	__brig_pid=$(cat "$__brig_status.jobs")
+	__brig_done
+	[ -n "$__brig_stop" ] && echo "$__brig_stop"
+}
+`)
 	b.WriteString("PROMPT_COMMAND=__brig_run\n")
 	return b.String()
 }
