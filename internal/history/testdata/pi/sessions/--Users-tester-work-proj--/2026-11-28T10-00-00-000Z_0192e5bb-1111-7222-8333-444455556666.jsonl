@@ -1,0 +1,2 @@
+{"type":"session","version":3,"id":"0192e5bb-1111-7222-8333-444455556666","timestamp":"2026-11-28T10:00:00.000Z","cwd":"/Users/tester/work/proj"}
+{"type":"message","id":"a1","message":{"role":"user","content":[{"type":"text","text":"hello pi"}]}}

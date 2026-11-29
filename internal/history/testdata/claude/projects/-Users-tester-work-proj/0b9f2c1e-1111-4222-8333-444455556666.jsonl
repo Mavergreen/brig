@@ -1,0 +1,4 @@
+{"type":"summary","summary":"fixture","leafUuid":"a"}
+{"type":"user","cwd":"/Users/tester/work/proj","sessionId":"0b9f2c1e-1111-4222-8333-444455556666","message":{"role":"user","content":"fix the <build> & go"},"timestamp":"2026-11-28T10:00:00.000Z"}
+{"type":"assistant","cwd":"/Users/tester/work/proj/sub/dir","message":{"role":"assistant","content":[{"type":"text","text":"ok, /Users/tester/work/proj is cwd"}]},"n":12345678901234567890}
+{"type":"user","cwd":"/Users/tester/work/proj-other","message":{"role":"user","content":"elsewhere"}}

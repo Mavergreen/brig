@@ -10,6 +10,7 @@ const usage = `usage: brig <command> [args]
 
   brig setup                 build the prepared 10.9 image (once, and after an upgrade)
   brig login <agent|login>   store a login on the host: claude, anthropic, chatgpt or openai
+  brig teleport [--agent A] <id|--list>   copy a session into your real agent history
   brig [flags] claude [args...]   run Claude Code in a fresh VM on this folder
   brig [flags] codex [args...]    run Codex
   brig [flags] pi [args...]       run pi
@@ -34,6 +35,8 @@ func main() {
 		os.Exit(setup(os.Args[2:], os.Stdout, os.Stderr))
 	case "login":
 		os.Exit(runLogin(os.Args[2:], os.Stderr))
+	case "teleport":
+		os.Exit(runTeleport(os.Args[2:], os.Stdout, os.Stderr))
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stdout, usage)
 		os.Exit(0)
