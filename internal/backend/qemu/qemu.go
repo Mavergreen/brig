@@ -412,7 +412,7 @@ func (q *session) waitSSH(ctx context.Context, interval time.Duration) error {
 func (q *session) ping(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "ssh", append(q.sshArgs(false), "true")...).Run() == nil
+	return sshCommand(ctx, false, "ssh", append(q.sshArgs(false), "true")...).Run() == nil
 }
 
 // tail is the end of a file in Dir, labeled, or "" when it is empty.
@@ -469,8 +469,16 @@ func freeVNCDisplay() (int, error) {
 	return 0, errors.New("qemu: no free VNC display on 127.0.0.1 between :10 and :99")
 }
 
+// sshCommand is ssh or scp, which dies with brig where it can (Linux),
+// in a process group of its own unless tty (see sshAttr).
+func sshCommand(ctx context.Context, tty bool, name string, args ...string) *exec.Cmd {
+	c := exec.CommandContext(ctx, name, args...)
+	c.SysProcAttr = sshAttr(tty)
+	return c
+}
+
 func (q *session) ssh(ctx context.Context, tty bool, line string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	c := exec.CommandContext(ctx, "ssh", append(q.sshArgs(tty), line)...)
+	c := sshCommand(ctx, tty, "ssh", append(q.sshArgs(tty), line)...)
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
 	err := c.Run()
 	var ee *exec.ExitError
@@ -501,7 +509,7 @@ func (q *session) Exec(ctx context.Context, e backend.ExecSpec) (int, error) {
 }
 
 func (q *session) scp(ctx context.Context, args []string) error {
-	out, err := exec.CommandContext(ctx, "scp", args...).CombinedOutput()
+	out, err := sshCommand(ctx, false, "scp", args...).CombinedOutput()
 	if err != nil {
 		n := len(args)
 		return fmt.Errorf("qemu: scp %s %s: %v: %s", args[n-2], args[n-1], err, bytes.TrimSpace(out))

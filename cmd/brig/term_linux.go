@@ -26,12 +26,19 @@ func echoOff(fd int) (func(), error) {
 	return func() { unix.IoctlSetTermios(fd, unix.TCSETS, &old) }, nil
 }
 
-// saveTerminal records a terminal's state and returns how to put it back.
-func saveTerminal(fd int) (func(), error) {
+// saveTerminal records a terminal's state and returns it and how to put
+// it back. Putting it back is left undone while brig is in the background
+// (bg), where it would stop brig, and where the terminal is the shell's.
+func saveTerminal(fd int) (*unix.Termios, func(), error) {
 	t, err := unix.IoctlGetTermios(fd, unix.TCGETS)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	old := *t
-	return func() { unix.IoctlSetTermios(fd, unix.TCSETS, &old) }, nil
+	return &old, func() {
+		if pg, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP); err == nil && pg != unix.Getpgrp() {
+			return
+		}
+		unix.IoctlSetTermios(fd, unix.TCSETS, &old)
+	}, nil
 }

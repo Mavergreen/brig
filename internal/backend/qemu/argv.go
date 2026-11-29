@@ -191,7 +191,10 @@ func (q *session) sshOptions() []string {
 func (q *session) sshArgs(tty bool) []string {
 	a := append(q.sshOptions(), "-p", strconv.Itoa(q.sshPort))
 	if tty {
-		a = append(a, "-t")
+		// -tt: a pty even though brig takes ssh's output through a
+		// pipe. No escape character: what the user types is the
+		// guest's, ~. included.
+		a = append(a, "-tt", "-e", "none")
 	}
 	return append(a, q.admin+"@127.0.0.1")
 }

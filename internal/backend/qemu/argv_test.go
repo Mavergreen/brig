@@ -2,8 +2,11 @@ package qemu
 
 import (
 	"context"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Mavergreen/brig/internal/backend"
@@ -235,7 +238,8 @@ func TestSSHArgs(t *testing.T) {
 		{"-o", "StrictHostKeyChecking=accept-new"},
 		{"-i", "/k"},
 		{"-p", "40022"},
-		{"-t"},
+		{"-tt"},
+		{"-e", "none"},
 	} {
 		if !containsRun(got, want) {
 			t.Errorf("ssh args %q lack %q", got, want)
@@ -244,8 +248,26 @@ func TestSSHArgs(t *testing.T) {
 	if got[len(got)-1] != "brigadmin@127.0.0.1" {
 		t.Errorf("ssh args %q do not end with brigadmin@127.0.0.1", got)
 	}
-	if containsRun(q.sshArgs(false), []string{"-t"}) {
+	if containsRun(q.sshArgs(false), []string{"-tt"}) || containsRun(q.sshArgs(false), []string{"-t"}) {
 		t.Error("-t without TTY")
+	}
+}
+
+// Every ssh and scp but the terminal's leads a process group of its
+// own, so the terminal's signals reach brig alone; the terminal's stays
+// in brig's, which holds the terminal. Each dies with brig.
+func TestSSHProcessGroup(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		cmd *exec.Cmd
+		own bool
+	}{{sshCommand(ctx, false, "ssh", "x"), true}, {sshCommand(ctx, false, "scp", "x"), true}, {sshCommand(ctx, true, "ssh", "x"), false}} {
+		if c.cmd.SysProcAttr == nil || c.cmd.SysProcAttr.Setpgid != c.own {
+			t.Errorf("%s %q: a process group of its own %v, want %v", c.cmd.Path, c.cmd.Args, c.cmd.SysProcAttr.Setpgid, c.own)
+		}
+		if runtime.GOOS == "linux" && c.cmd.SysProcAttr.Pdeathsig != syscall.SIGKILL {
+			t.Errorf("%s: outlives brig", c.cmd.Path)
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -82,6 +83,9 @@ type Stdio struct {
 	In       io.Reader
 	Out, Err io.Writer
 	TTY      bool // In (and Out) are a terminal: the command gets one too
+	// Term is the host terminal, with TTY: brig resets and restores it
+	// after the command, and gives the guest its editing keys.
+	Term Terminal
 }
 
 // deps are what a session needs from the host, swapped by tests.
@@ -123,6 +127,131 @@ type session struct {
 	returnErr error    // --clone: Return failed; the session dir is kept
 	guiLogin  bool     // --gui set a password in the overlay
 	stopCtx   context.Context
+
+	ending atomic.Bool // a signal is ending the session
+
+	// brig's messages go out in order through one printer; while the
+	// command holds the terminal they wait until brig has put it back
+	// (see emit).
+	sayMu     sync.Mutex
+	sayOn     bool // the printer runs
+	sayClosed bool // and has been drained: write directly
+	sayHeld   bool
+	sayQ      []string
+	sayCh     chan string
+	sayStop   chan struct{}
+	sayDone   chan struct{}
+	sayWrite  func(m string) // the actual write, to Stdio.Err
+}
+
+// How long Run waits, at the end, for the printer to write what it was
+// given (the terminal may have stalled), and how many messages it holds.
+var (
+	sayDrainWait = 2 * time.Second
+	sayBuffer    = 16
+)
+
+// startSay starts the printer and returns how to drain it: it waits
+// for the messages already given, for at most sayDrainWait; later ones
+// are written directly (or, from the signal path, dropped).
+func (s *session) startSay() (drain func()) {
+	s.sayCh = make(chan string, sayBuffer)
+	s.sayStop = make(chan struct{})
+	s.sayDone = make(chan struct{})
+	go func() {
+		defer close(s.sayDone)
+		for {
+			select {
+			case m := <-s.sayCh:
+				s.sayWrite(m)
+			case <-s.sayStop:
+				for {
+					select {
+					case m := <-s.sayCh:
+						s.sayWrite(m)
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+	s.sayMu.Lock()
+	s.sayOn = true
+	s.sayMu.Unlock()
+	return func() {
+		s.sayMu.Lock()
+		s.sayClosed = true
+		s.sayMu.Unlock()
+		close(s.sayStop)
+		select {
+		case <-s.sayDone:
+		case <-time.After(sayDrainWait):
+		}
+	}
+}
+
+// emit says m through the printer, in order. From the signal path
+// (wait false) it never waits: a message the printer has no room for
+// (a stalled terminal) is dropped, as is one after the drain. While the
+// command holds the terminal, messages wait until brig has reset its
+// modes and put it back, so that a TUI's alternate screen going away
+// doesn't take them with it.
+func (s *session) emit(m string, wait bool) {
+	s.sayMu.Lock()
+	switch {
+	case !s.sayOn || s.sayClosed:
+		s.sayMu.Unlock()
+		if wait {
+			s.sayWrite(m)
+		}
+		return
+	case s.sayHeld:
+		s.sayQ = append(s.sayQ, m)
+		s.sayMu.Unlock()
+		return
+	case !wait:
+		s.sendSay(m)
+		s.sayMu.Unlock()
+		return
+	}
+	s.sayMu.Unlock()
+	select {
+	case s.sayCh <- m:
+	case <-s.sayDone:
+		s.sayWrite(m)
+	}
+}
+
+// sayLater says a message from the signal path, which must not wait.
+func (s *session) sayLater(format string, args ...any) {
+	s.emit(fmt.Sprintf(format, args...), false)
+}
+
+// sendSay hands m to the printer, never waiting; s.sayMu is held.
+func (s *session) sendSay(m string) {
+	select {
+	case s.sayCh <- m:
+	default: // the printer is sayBuffer behind on a stalled terminal
+	}
+}
+
+// holdSay holds messages until the returned func, which hands them to
+// the printer.
+func (s *session) holdSay() (release func()) {
+	s.sayMu.Lock()
+	s.sayHeld = true
+	s.sayMu.Unlock()
+	return func() {
+		s.sayMu.Lock()
+		defer s.sayMu.Unlock()
+		for _, m := range s.sayQ {
+			if s.sayOn && !s.sayClosed {
+				s.sendSay(m)
+			}
+		}
+		s.sayHeld, s.sayQ = false, nil
+	}
 }
 
 // Run runs o in a fresh VM and returns the command's exit status. A
@@ -130,7 +259,9 @@ type session struct {
 // signal is 128 plus its number. Teardown always runs.
 func Run(ctx context.Context, d paths.Dirs, b backend.Backend, o Options, stdio Stdio) (exit int, err error) {
 	s := &session{d: d, b: b, o: o, io: stdio, p: o.Preset}
-	s.say = func(format string, args ...any) { fmt.Fprintf(stdio.Err, "brig: "+format+"\n", args...) }
+	s.sayWrite = func(m string) { fmt.Fprintf(stdio.Err, "brig: %s\n", m) }
+	s.say = func(format string, args ...any) { s.emit(fmt.Sprintf(format, args...), true) }
+	defer s.startSay()()
 
 	// The first signal stops the command and tears down (a kept guest
 	// shuts down); a second forces the VM off.
@@ -161,12 +292,19 @@ func Run(ctx context.Context, d paths.Dirs, b backend.Backend, o Options, stdio 
 					got = sig.(syscall.Signal)
 				}
 				mu.Unlock()
+				// Nothing here may wait on the terminal: the next
+				// signal (force) is read here too. So the teardown
+				// starts first, and the word goes out on its own.
+				s.ending.Store(true)
 				if n == 1 {
-					s.say("%v; stopping the session", sig)
 					cancelRun()
 				} else {
-					s.say("%v again; forcing the VM off", sig)
 					force()
+				}
+				if n == 1 {
+					s.sayLater("%v; stopping the session", sig)
+				} else {
+					s.sayLater("%v again; forcing the VM off", sig)
 				}
 			case <-done:
 				return
@@ -452,20 +590,35 @@ func (s *session) run(ctx context.Context) (int, error) {
 
 	// 11. the guest's files, then the command, as the guest user, in the
 	// workspace.
+	exitFile := "/tmp/brig-exit-" + s.id
+	script := filesScript(files, uid)
+	if s.io.TTY {
+		keys := ""
+		if s.io.Term != nil {
+			keys = s.io.Term.Keys()
+		}
+		script += shellScript(ghome, s.id, s.work, exitFile, keys, argv)
+	}
 	var out bytes.Buffer
 	code, err := vm.Exec(ctx, backend.ExecSpec{User: o.User, Argv: []string{"/bin/sh", "-s"},
-		Stdin: strings.NewReader(filesScript(files, uid)), Stdout: &out, Stderr: &out})
+		Stdin: strings.NewReader(script), Stdout: &out, Stderr: &out})
 	if err != nil {
 		return 1, err
 	}
 	if code != 0 {
 		return 1, fmt.Errorf("preparing the guest exited %d: %s", code, bytes.TrimSpace(out.Bytes()))
 	}
-	exitFile := "/tmp/brig-exit-" + s.id
-	code, err = vm.Exec(ctx, backend.ExecSpec{
+	e := backend.ExecSpec{
 		User: o.User, Bootstrap: bootstrap, Argv: append([]string{"/bin/sh", "-c", wrapper, "brig", s.work, exitFile}, argv...),
 		Env: env, TTY: s.io.TTY, Stdin: s.io.In, Stdout: s.io.Out, Stderr: s.io.Err,
-	})
+	}
+	if s.io.TTY {
+		e.Argv = loginShell
+		env[runEnv] = s.id // only this shell runs the command
+		code, err = s.execTTY(ctx, e)
+	} else {
+		code, err = vm.Exec(ctx, e)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return code, nil // a signal: Run gives its status
@@ -536,13 +689,14 @@ func (s *session) argv() []string {
 
 // wrapper runs the command ("$@" after the work dir and the status
 // file) in the work dir and records its exit status, so a 255 from the
-// command can be told from ssh's own. A Ctrl-C in the guest's terminal
-// reaches the command; the trap (a handler, which exec resets, unlike an
-// ignore) keeps sh alive to record what it exited with.
-const wrapper = `cd "$1" || exit 125
-f=$2
+// command can be told from ssh's own. A Ctrl-C in the guest's terminal,
+// or a kill %1 at its shell, reaches the command; the traps (handlers,
+// which exec resets, unlike an ignore) keep sh alive to record what it
+// exited with.
+const wrapper = `f=$2
+cd "$1" || { echo 125 > "$f" 2>/dev/null; exit 125; }
 shift 2
-trap : INT
+trap : INT TERM
 "$@"
 s=$?
 echo "$s" > "$f" 2>/dev/null

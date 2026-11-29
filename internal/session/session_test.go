@@ -189,7 +189,7 @@ func (s *fakeSession) Discard() error {
 // isCommand says whether e, as the guest user, is the session's command
 // (through the wrapper).
 func isCommand(e backend.ExecSpec) bool {
-	return len(e.Argv) > 2 && e.Argv[1] == "-c" && e.Argv[2] == wrapper
+	return len(e.Argv) > 2 && e.Argv[1] == "-c" && e.Argv[2] == wrapper || slices.Equal(e.Argv, loginShell)
 }
 
 // agentExec is the last Exec as the guest user that is the session's
