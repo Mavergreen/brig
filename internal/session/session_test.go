@@ -39,6 +39,11 @@ const testUser = "someone"
 // hard-coded uid shows.
 const testUID = 503
 
+// testManifest is the image's manifest in these tests.
+func testManifest() image.Manifest {
+	return image.Manifest{User: testUser, UID: testUID, Resolution: image.Resolution}
+}
+
 // recorder is the order things happened in, shared by the hooks and
 // the fake backend.
 type recorder struct {
@@ -70,7 +75,8 @@ type fakeBackend struct {
 	stops    int
 	discards int
 
-	failMount bool
+	failMount   bool
+	failDiscard bool // Discard fails and leaves the dir
 	// onStop runs inside Stop (teardown), before it returns.
 	onStop func()
 	// agent runs in place of the session's command; nil exits 0.
@@ -95,9 +101,10 @@ type fakeSession struct {
 
 func (s *fakeSession) Exec(ctx context.Context, e backend.ExecSpec) (int, error) {
 	var in string
-	if e.Stdin != nil && e.User != "" && e.Argv[0] == "/bin/sh" && e.Argv[1] == "-s" {
+	if e.Stdin != nil && (e.User == "" || e.Argv[0] == "/bin/sh" && e.Argv[1] == "-s") {
 		b, _ := io.ReadAll(e.Stdin)
 		in = string(b)
+		e.Stdin = strings.NewReader(in)
 	}
 	s.b.mu.Lock()
 	s.b.execs = append(s.b.execs, e)
@@ -105,7 +112,11 @@ func (s *fakeSession) Exec(ctx context.Context, e backend.ExecSpec) (int, error)
 	s.b.mu.Unlock()
 	switch {
 	case e.User == "":
-		s.b.rec.add("admin " + e.Argv[0])
+		w := e.Argv[0]
+		if w == "sudo" && len(e.Argv) > 2 {
+			w = e.Argv[2]
+		}
+		s.b.rec.add("admin " + w)
 		if s.b.admin != nil {
 			return s.b.admin(e)
 		}
@@ -113,8 +124,14 @@ func (s *fakeSession) Exec(ctx context.Context, e backend.ExecSpec) (int, error)
 	case e.Argv[1] == "-s":
 		s.b.rec.add("files")
 		return 0, nil
+	case !isCommand(e):
+		s.b.rec.add("user " + strings.Join(e.Argv[:2], " "))
+		return 0, nil
+	case e.Bootstrap > 0:
+		s.b.rec.add(fmt.Sprintf("exec bsexec %d", e.Bootstrap))
+	default:
+		s.b.rec.add("exec")
 	}
-	s.b.rec.add("exec")
 	if s.b.agent != nil {
 		return s.b.agent(ctx, e)
 	}
@@ -153,10 +170,19 @@ func (s *fakeSession) Discard() error {
 	s.b.mu.Lock()
 	s.b.discards++
 	s.b.mu.Unlock()
+	if s.b.failDiscard {
+		return errors.New("discard failed")
+	}
 	if !s.spec.Keep {
 		return os.RemoveAll(s.spec.Dir)
 	}
 	return nil
+}
+
+// isCommand says whether e, as the guest user, is the session's command
+// (through the wrapper).
+func isCommand(e backend.ExecSpec) bool {
+	return len(e.Argv) > 2 && e.Argv[1] == "-c" && e.Argv[2] == wrapper
 }
 
 // agentExec is the last Exec as the guest user that is the session's
@@ -166,7 +192,7 @@ func (b *fakeBackend) agentExec(t *testing.T) backend.ExecSpec {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i := len(b.execs) - 1; i >= 0; i-- {
-		if e := b.execs[i]; e.User != "" && e.Argv[1] != "-s" {
+		if e := b.execs[i]; e.User != "" && isCommand(e) {
 			return e
 		}
 	}
@@ -252,12 +278,12 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(func() { deps = saved })
 	var mu sync.Mutex
 	deps.hostCheck = func() error { e.rec.add("hostcheck"); return nil }
-	deps.image = func(d paths.Dirs, user string) (string, int, error) {
+	deps.image = func(d paths.Dirs, user string) (string, image.Manifest, error) {
 		e.rec.add("image")
 		if user != testUser {
 			t.Errorf("image for user %q, want %q", user, testUser)
 		}
-		return filepath.Join(e.d.Data, "images", "x", image.PreparedName), testUID, nil
+		return filepath.Join(e.d.Data, "images", "x", image.PreparedName), testManifest(), nil
 	}
 	deps.serveFS = func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error) {
 		e.rec.add("serve " + filepath.Base(sock))
@@ -321,7 +347,7 @@ func (e *env) sessionDirs() []string {
 	return names
 }
 
-// Fakes of a real login's shape (R36).
+// Fakes of a real login's shape.
 var (
 	fakeToken = "sk-ant-oat01-REALSECRET-" + strings.Repeat("0123456789abcdef", 6)[:84]
 	fakeKey   = "sk-proj-REALSECRET-" + strings.Repeat("0123456789abcdef", 4)[:45]
@@ -336,12 +362,12 @@ func (e *env) saveClaudeToken() {
 func TestSessionOrder(t *testing.T) {
 	e := newEnv(t)
 	e.saveClaudeToken()
-	deps.image = func(paths.Dirs, string) (string, int, error) {
+	deps.image = func(paths.Dirs, string) (string, image.Manifest, error) {
 		e.rec.add("image")
 		if len(e.sessionDirs()) != 0 {
 			t.Error("a session dir exists before the image check")
 		}
-		return "/nonexistent/prepared.qcow2", testUID, nil
+		return "/nonexistent/prepared.qcow2", testManifest(), nil
 	}
 	code, err := e.run(e.options(e.claude()))
 	if err != nil || code != 0 {
@@ -434,7 +460,7 @@ func TestSessionRefusesMissingCreds(t *testing.T) {
 	}
 }
 
-// R27/R30: codex and pi take more than one login; the refusal names each.
+// Codex and pi take more than one login; the refusal names each.
 func TestSessionMissingCredsNamesAccounts(t *testing.T) {
 	e := newEnv(t)
 	for name, want := range map[string][]string{
@@ -456,7 +482,9 @@ func TestSessionMissingCredsNamesAccounts(t *testing.T) {
 func TestSessionRefusesStaleImage(t *testing.T) {
 	e := newEnv(t)
 	e.saveClaudeToken()
-	deps.image = func(paths.Dirs, string) (string, int, error) { return "", 0, &image.Stale{Want: "abc"} }
+	deps.image = func(paths.Dirs, string) (string, image.Manifest, error) {
+		return "", image.Manifest{}, &image.Stale{Want: "abc"}
+	}
 	_, err := e.run(e.options(e.claude()))
 	if err == nil || !strings.Contains(err.Error(), "brig setup") {
 		t.Fatalf("Run: %v, want a stale-image refusal naming brig setup", err)
@@ -616,7 +644,7 @@ func TestStaleSessionDirIgnored(t *testing.T) {
 	}
 }
 
-// R9: the session dir is made exclusively; an ID already taken is
+// The session dir is made exclusively; an ID already taken is
 // drawn again.
 func TestSessionDirExclusive(t *testing.T) {
 	e := newEnv(t)
@@ -926,7 +954,7 @@ func TestCloneRefusedOutsideGit(t *testing.T) {
 	}
 }
 
-// R38: when Return fails the session dir is kept, its path and the error
+// When Return fails the session dir is kept, its path and the error
 // are printed, and the sweep leaves it alone.
 func TestCloneReturnFailureKeepsDir(t *testing.T) {
 	e := newEnv(t)
@@ -959,23 +987,6 @@ func TestCloneReturnFailureKeepsDir(t *testing.T) {
 	sweep(e.d, func(string, ...any) {})
 	if _, err := os.Stat(filepath.Join(dir, "clone")); err != nil {
 		t.Errorf("sweep removed it: %v", err)
-	}
-}
-
-func TestNotYetBuiltFlagsRefused(t *testing.T) {
-	e := newEnv(t)
-	for _, set := range []func(*Options){
-		func(o *Options) { o.Forge = true },
-		func(o *Options) { o.GUI = true },
-	} {
-		o := e.options(preset.Run(nil), "true")
-		set(&o)
-		if _, err := e.run(o); err == nil {
-			t.Errorf("%+v ran", o)
-		}
-	}
-	if len(e.b.specs) != 0 {
-		t.Error("a VM started")
 	}
 }
 
@@ -1104,7 +1115,7 @@ func fakeJWT(claims map[string]any) string {
 	return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString(b) + "." + enc.EncodeToString([]byte("REALSIGNATURE-xyz"))
 }
 
-// R24/R27: a ChatGPT login goes to the proxy as a refreshing source; the
+// A ChatGPT login goes to the proxy as a refreshing source; the
 // guest's auth.json carries placeholder JWTs with the account's claims,
 // JSON-escaped markers, and no real token.
 func TestChatGPTLoginSwapped(t *testing.T) {
@@ -1166,7 +1177,7 @@ func TestChatGPTLoginSwapped(t *testing.T) {
 	}
 }
 
-// R27: pi takes the login the host has, subscription first, and says
+// pi takes the login the host has, subscription first, and says
 // when a Claude subscription is billed as extra usage.
 func TestPiPicksLoginByKind(t *testing.T) {
 	e := newEnv(t)
@@ -1338,7 +1349,7 @@ func TestSharedSourceLogOutlivesFirstSession(t *testing.T) {
 	}
 }
 
-// R36: a stored login of the wrong shape (a truncated paste, escape
+// A stored login of the wrong shape (a truncated paste, escape
 // codes) is refused at the start with the brig login fix, never sent as
 // whatever kind its first bytes suggest.
 func TestSessionRefusesAMisshapenLogin(t *testing.T) {

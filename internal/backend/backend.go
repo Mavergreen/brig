@@ -32,8 +32,12 @@ type SessionSpec struct {
 }
 
 // ExecSpec is one command in the guest. An empty User is the admin user.
+// A nonzero Bootstrap runs it in that process's launchd bootstrap
+// namespace (launchctl bsexec), where a logged-in user's loginwindow
+// gives it the window server.
 type ExecSpec struct {
 	User           string
+	Bootstrap      int
 	Argv           []string
 	Env            map[string]string
 	TTY            bool

@@ -15,10 +15,10 @@ import (
 // and 10.9's kernel predates x2APIC and the TSC deadline timer.
 const CPU = "SandyBridge,vendor=GenuineIntel,-x2apic,-tsc-deadline,enforce"
 
-// MountOptions mount the workspace over a guestfwd (measured in Task 1 S2).
+// MountOptions mount the workspace over a guestfwd.
 // locallocks gives flock and fcntl locks within the guest, which SQLite
 // and codex need; with nolocks beside it 10.9 refuses every lock
-// (ENOTSUP, measured in Task 8).
+// (ENOTSUP, measured in a real session).
 const MountOptions = "vers=3,tcp,port=2049,mountport=2049,locallocks"
 
 const (
@@ -126,7 +126,9 @@ func quoteAll(words []string) string {
 }
 
 // remoteCommand is the line the admin's shell runs for e: argv with e.Env,
-// through sudo and a login bash as e.User when that is someone else.
+// through sudo and a login bash as e.User when that is someone else, and
+// with a Bootstrap, from root's launchctl bsexec into that namespace, as
+// e.User or the admin.
 func remoteCommand(admin string, e backend.ExecSpec) string {
 	var words []string
 	if len(e.Env) > 0 {
@@ -141,14 +143,21 @@ func remoteCommand(admin string, e backend.ExecSpec) string {
 		}
 	}
 	words = append(words, e.Argv...)
-	if e.User != "" && e.User != admin {
+	user := e.User
+	if e.Bootstrap > 0 && user == "" {
+		user = admin // bsexec runs as root; come back down
+	}
+	if user != "" && (user != admin || e.Bootstrap > 0) {
 		// Not sudo -i: it hands the words to the user's login shell with
 		// every character escaped but $, so "$X" in an argument or a value
 		// would expand there (measured on 10.9's sudo). sudo -H execs bash
 		// directly, words intact; bash -l reads the login profile and cd
 		// goes home, as -i would.
-		words = append([]string{"sudo", "-n", "-u", e.User, "-H", "--",
+		words = append([]string{"sudo", "-n", "-u", user, "-H", "--",
 			"/bin/bash", "-lc", `cd && exec "$0" "$@"`}, words...)
+	}
+	if e.Bootstrap > 0 {
+		words = append([]string{"sudo", "-n", "/bin/launchctl", "bsexec", strconv.Itoa(e.Bootstrap)}, words...)
 	}
 	return quoteAll(words)
 }

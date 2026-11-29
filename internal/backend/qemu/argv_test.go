@@ -204,6 +204,10 @@ func TestRemoteCommand(t *testing.T) {
 			`sudo -n -u someone -H -- /bin/bash -lc 'cd && exec "$0" "$@"' env HOME=/Users/someone claude 'it'\''s'`},
 		{"other user no env", backend.ExecSpec{User: "someone", Argv: []string{"id"}},
 			`sudo -n -u someone -H -- /bin/bash -lc 'cd && exec "$0" "$@"' id`},
+		{"other user in a bootstrap", backend.ExecSpec{User: "someone", Bootstrap: 84, Argv: []string{"id"}, Env: map[string]string{"A": "1"}},
+			`sudo -n /bin/launchctl bsexec 84 sudo -n -u someone -H -- /bin/bash -lc 'cd && exec "$0" "$@"' env A=1 id`},
+		{"admin in a bootstrap", backend.ExecSpec{Bootstrap: 84, Argv: []string{"id"}},
+			`sudo -n /bin/launchctl bsexec 84 sudo -n -u brigadmin -H -- /bin/bash -lc 'cd && exec "$0" "$@"' id`},
 	} {
 		if got := remoteCommand("brigadmin", c.e); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)

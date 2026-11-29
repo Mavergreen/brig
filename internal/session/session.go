@@ -38,7 +38,7 @@ import (
 	"github.com/Mavergreen/brig/pins"
 )
 
-// The guest's fixed addresses for what brig serves (the plan's table).
+// The guest's fixed addresses for what brig serves.
 const (
 	proxyIP          = "10.0.2.100"
 	proxyHTTPPort    = 80
@@ -68,7 +68,8 @@ type Options struct {
 	Preset preset.Preset // preset.Get(name, image.GuestHome(User)), or preset.Run
 	Args   []string      // after the preset's Argv, unchanged
 	Folder string        // the host folder to mount; "" is the current one
-	// Forge and GUI are not built yet (Task 11): refused.
+	// GUI logs the guest user in on a desktop (implies Screen). Forge is
+	// refused: the guest has no git yet.
 	Clone, Keep, Screen, GUI, Forge, Prompts bool
 	Allow                                    []string // CONNECT host:port, beyond the preset's
 	User                                     string   // the guest user (image.HostGuestUser)
@@ -85,20 +86,19 @@ type Stdio struct {
 // deps are what a session needs from the host, swapped by tests.
 var deps = struct {
 	hostCheck   func() error
-	image       func(d paths.Dirs, user string) (img string, uid int, err error)
+	image       func(d paths.Dirs, user string) (img string, m image.Manifest, err error)
 	serveFS     func(ctx context.Context, sock, root string, p workspace.Policy, o workspace.Owner) (string, func() error, error)
 	serveProxy  func(ctx context.Context, c proxy.Config, dir string) (string, string, func() error, error)
 	newID       func() string
 	cloneReturn func(folder, work, branch string) (string, error)
 }{
 	hostCheck: func() error { return hostcheck.Check(hostcheck.Root("/"), exec.LookPath) },
-	image: func(d paths.Dirs, user string) (string, int, error) {
+	image: func(d paths.Dirs, user string) (string, image.Manifest, error) {
 		p, err := image.LoadPins(bytes.NewReader(pins.Products))
 		if err != nil {
-			return "", 0, err
+			return "", image.Manifest{}, err
 		}
-		img, m, err := image.CurrentManifest(d, p, user)
-		return img, m.UID, err
+		return image.CurrentManifest(d, p, user)
 	},
 	serveFS:     workspace.Serve,
 	serveProxy:  proxy.Serve,
@@ -120,6 +120,7 @@ type session struct {
 	vm        backend.Session
 	undo      []func() // teardown, run last first
 	returnErr error    // --clone: Return failed; the session dir is kept
+	guiLogin  bool     // --gui set a password in the overlay
 	stopCtx   context.Context
 }
 
@@ -208,9 +209,7 @@ func (s *session) run(ctx context.Context) (int, error) {
 	o := s.o
 	switch {
 	case o.Forge:
-		return 1, errors.New("--forge is not built yet")
-	case o.GUI:
-		return 1, errors.New("--gui is not built yet")
+		return 1, errForge
 	case o.User == "":
 		return 1, errors.New("session: no guest user")
 	}
@@ -244,9 +243,13 @@ func (s *session) run(ctx context.Context) (int, error) {
 	if err := deps.hostCheck(); err != nil {
 		return 1, err
 	}
-	img, uid, err := deps.image(s.d, o.User)
+	img, m, err := deps.image(s.d, o.User)
 	if err != nil {
 		return 1, err
+	}
+	uid := m.UID
+	if o.GUI && m.Resolution != image.Resolution {
+		return 1, fmt.Errorf("--gui needs the image's fixed screen size %s, and this image has %q; run brig setup", image.Resolution, m.Resolution)
 	}
 	var l *login
 	if s.p.Mode == preset.Swap && len(s.p.Auth) > 0 {
@@ -380,18 +383,31 @@ func (s *session) run(ctx context.Context) (int, error) {
 		env["NO_PROXY"], env["no_proxy"] = np, np
 	}
 
-	// 8. the VM.
+	// 8. the VM, cold booted, as every session is: --gui's login
+	// happens in this boot.
 	vm, err := s.b.Start(ctx, backend.SessionSpec{
 		ID: s.id, UUID: uuid, MAC: mac, Image: img, Dir: s.dir,
-		AdminKey: image.AdminKeyPath(s.d), Forwards: fwd, Screen: o.Screen, Keep: o.Keep,
+		AdminKey: image.AdminKeyPath(s.d), Forwards: fwd, Screen: o.Screen || o.GUI, Keep: o.Keep,
 	})
 	if err != nil {
 		return 1, err
 	}
 	s.vm = vm
 	s.push(s.stopVM)
-	if o.Screen {
+	if o.Screen || o.GUI {
 		fmt.Fprintf(s.io.Err, "VNC: %s\n", vm.ScreenAddr())
+	}
+
+	// 8a. --gui: the user logged in on the console, after a reboot, so
+	// before the mounts.
+	bootstrap := 0
+	if o.GUI {
+		if bootstrap, err = s.gui(ctx, uid); err != nil {
+			if ctx.Err() != nil {
+				return 1, nil // a signal: Run gives its status
+			}
+			return 1, err
+		}
 	}
 
 	// 9. the mounts.
@@ -422,7 +438,7 @@ func (s *session) run(ctx context.Context) (int, error) {
 	}
 	exitFile := "/tmp/brig-exit-" + s.id
 	code, err = vm.Exec(ctx, backend.ExecSpec{
-		User: o.User, Argv: append([]string{"/bin/sh", "-c", wrapper, "brig", s.work, exitFile}, argv...),
+		User: o.User, Bootstrap: bootstrap, Argv: append([]string{"/bin/sh", "-c", wrapper, "brig", s.work, exitFile}, argv...),
 		Env: env, TTY: s.io.TTY, Stdin: s.io.In, Stdout: s.io.Out, Stderr: s.io.Err,
 	})
 	switch {
@@ -500,6 +516,9 @@ func (s *session) giveBack(folder, work, branch string) {
 
 // finish discards the session dir, or says where it is kept.
 func (s *session) finish() {
+	if s.guiLogin && (s.o.Keep || s.returnErr != nil) {
+		s.say("the kept overlay contains an auto-login password for %s (/etc/kcpassword)", s.o.User)
+	}
 	if s.returnErr != nil {
 		s.say("kept the session in %s", s.dir)
 		return
@@ -511,6 +530,9 @@ func (s *session) finish() {
 	if s.vm != nil {
 		if err := s.vm.Discard(); err != nil {
 			s.report("discarding the session", err)
+			if s.guiLogin {
+				s.say("the overlay left in %s contains an auto-login password for %s (/etc/kcpassword)", s.dir, s.o.User)
+			}
 			return
 		}
 	}
@@ -537,7 +559,7 @@ func (s *session) slow(what string, f func() error) {
 	s.report("stopping the proxy", <-done)
 }
 
-// newSessionDir makes <State>/sessions/<id> exclusively (R9), drawing a
+// newSessionDir makes <State>/sessions/<id> exclusively, drawing a
 // new ID while one is taken, and records brig's PID there.
 func newSessionDir(d paths.Dirs, keep bool) (id, dir string, err error) {
 	if err := os.MkdirAll(filepath.Join(d.State, "sessions"), 0o700); err != nil {

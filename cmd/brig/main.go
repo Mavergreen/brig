@@ -23,7 +23,8 @@ Flags go before the agent; everything after it goes to the agent unchanged.
   --prompts             keep the agent's own permission prompts on
   --allow host:port,... let the VM open HTTPS tunnels to these hosts
   --clone               work on a clone of HEAD; the work comes back as brig/<preset>-<id>
-  --forge, --gui        not built yet
+  --gui                 log the guest user in on a desktop, for computer use (implies --screen)
+  --forge               refused: needs git in the guest, which waits on a family git product
 `
 
 func main() {
