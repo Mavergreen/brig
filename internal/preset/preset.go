@@ -2,16 +2,16 @@
 // guest files, the history directory and, per way of signing in, the proxy
 // route and the guest's placeholder credential.
 //
-// Every value comes from Task 1's S1 measurements (the decision table in
-// .superpowers/findings/2026-11-28-brig-spikes.md) and is PROVISIONAL until
-// the owner's real login. Where S1 did not measure a detail, a comment says
+// Every value comes from watching each agent run against a stand-in
+// provider, and is PROVISIONAL until the owner's real login. Where that
+// did not measure a detail, a comment says
 // "PROVISIONAL (unmeasured)". No preset holds a real credential: a Route's
 // Real and Source are left unset for the run to fill from AuthVariant.Key.
 //
 // Ways of signing in are AuthVariants, subscription first, then API key.
 // The run picks one per provider by the stored login's kind (creds.Kind).
 //
-// Placeholders have the shape S1 measured for the real credential, so the
+// Placeholders have the measured shape of the real credential, so the
 // agent takes the auth path we expect, and each contains
 // "brig-placeholder-<preset>", so it is recognisable and never valid.
 package preset
@@ -50,7 +50,7 @@ const (
 	KeyOpenAI    = "openai"    // API key: codex and pi
 )
 
-// Where the guest reaches the proxy (S1: guestfwd 10.0.2.100:80).
+// Where the guest reaches the proxy (measured: guestfwd 10.0.2.100:80).
 const proxyURL = "http://10.0.2.100:80"
 
 // Markers in File.Contents that the run substitutes, because the values
@@ -112,7 +112,7 @@ type Preset struct {
 	// have several variants (a token or an API key): the run takes the
 	// one matching the stored login's creds.Kind.
 	Auth  []AuthVariant
-	Allow []string // CONNECT allowlist: empty for every agent (S1)
+	Allow []string // CONNECT allowlist: empty for every agent
 	// GuestHome is the history mount point in the guest.
 	GuestHome string
 	// Settings are host paths under ~ copied read-only at start.
@@ -135,20 +135,22 @@ func route(provider, upstream, header, placeholder string, paths []proxy.Path) p
 
 // jwt is the preset's stand-in for a ChatGPT access token: JWT-shaped, far
 // from expiry, and naming the placeholder. The run rebuilds it with the
-// account's claims (S1: codex and pi read chatgpt_account_id).
+// account's claims (measured: codex and pi read chatgpt_account_id).
 func jwt(name string) string {
 	return proxy.PlaceholderJWT(map[string]any{"brig_placeholder": "brig-placeholder-" + name}, farFuture)
 }
 
-// Get returns a fresh copy of the named preset: "claude", "codex" or "pi".
-func Get(name string) (Preset, bool) {
+// Get returns a fresh copy of the named preset: "claude", "codex" or
+// "pi", for a guest user whose home is home (the user takes the host
+// user's name, so no guest path is fixed).
+func Get(name, home string) (Preset, bool) {
 	switch name {
 	case "claude":
-		return claude(), true
+		return claude(home), true
 	case "codex":
-		return codex(), true
+		return codex(home), true
 	case "pi":
-		return pi(), true
+		return pi(home), true
 	}
 	return Preset{}, false
 }
@@ -158,20 +160,20 @@ func Run(argv []string) Preset {
 	return Preset{Name: "run", Argv: append([]string(nil), argv...), Env: map[string]string{}, Mode: Swap}
 }
 
-// claudeJSON seeds ~/.claude.json. S1 measured only hasCompletedOnboarding
+// claudeJSON seeds ~/.claude.json. Only hasCompletedOnboarding was measured
 // (plus a trusted project). PROVISIONAL (unmeasured): the other keys stop
 // the trust dialog, the bypass-permissions acceptance and, for an API key,
 // the "use this key?" question (which wants the key's last 20 characters).
-func claudeJSON(approvedKey string) File {
+func claudeJSON(home, approvedKey string) File {
 	extra := ""
 	if approvedKey != "" {
 		extra = ",\"customApiKeyResponses\":{\"approved\":[\"" + approvedKey[len(approvedKey)-20:] + "\"],\"rejected\":[]}"
 	}
-	return File{Path: "/Users/agent/.claude.json", Mode: 0o600, Contents: "{\"hasCompletedOnboarding\":true,\"bypassPermissionsModeAccepted\":true," +
+	return File{Path: home + "/.claude.json", Mode: 0o600, Contents: "{\"hasCompletedOnboarding\":true,\"bypassPermissionsModeAccepted\":true," +
 		"\"projects\":{\"" + Workspace + "\":{\"hasTrustDialogAccepted\":true}}" + extra + "}\n"}
 }
 
-func claude() Preset {
+func claude(home string) Preset {
 	const (
 		tok = "sk-ant-oat01-brig-placeholder-claude"
 		key = "sk-ant-api03-brig-placeholder-claude"
@@ -186,25 +188,25 @@ func claude() Preset {
 			{
 				Provider: ProviderAnthropic, Kind: creds.KindToken, Key: KeyAnthropic,
 				Env:   map[string]string{"ANTHROPIC_BASE_URL": base, "CLAUDE_CODE_OAUTH_TOKEN": tok},
-				Files: []File{claudeJSON("")},
+				Files: []File{claudeJSON(home, "")},
 				Route: route(ProviderAnthropic, "https://api.anthropic.com", "Authorization", tok, proxy.AnthropicPaths()),
 			},
 			{
-				// S1 measured ANTHROPIC_API_KEY sending X-Api-Key to the base
+				// Measured: ANTHROPIC_API_KEY sending X-Api-Key to the base
 				// URL. PROVISIONAL (unmeasured): that the same paths suffice
 				// with a key.
 				Provider: ProviderAnthropic, Kind: creds.KindAPIKey, Key: KeyAnthropic,
 				Env:   map[string]string{"ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": key},
-				Files: []File{claudeJSON(key)},
+				Files: []File{claudeJSON(home, key)},
 				Route: route(ProviderAnthropic, "https://api.anthropic.com", "x-api-key", key, proxy.AnthropicPaths()),
 			},
 		},
-		GuestHome: "/Users/agent/.claude",
+		GuestHome: home + "/.claude",
 		Settings:  []string{".claude/CLAUDE.md"},
 	}
 }
 
-func codex() Preset {
+func codex(home string) Preset {
 	const (
 		refresh = "/codex-auth/oauth/token"
 		rt      = "brig-placeholder-codex-refresh"
@@ -221,10 +223,10 @@ func codex() Preset {
 				Env: map[string]string{"CODEX_REFRESH_TOKEN_URL_OVERRIDE": proxyURL + refresh},
 				Files: []File{
 					// Both base URLs are needed: without chatgpt_base_url codex
-					// stops at wham/accounts/check (S1).
-					{Path: "/Users/agent/.codex/config.toml", Mode: 0o600, Contents: "openai_base_url = \"" + proxyURL + "/chatgpt/backend-api/codex\"\n" +
+					// stops at wham/accounts/check.
+					{Path: home + "/.codex/config.toml", Mode: 0o600, Contents: "openai_base_url = \"" + proxyURL + "/chatgpt/backend-api/codex\"\n" +
 						"chatgpt_base_url = \"" + proxyURL + "/chatgpt/backend-api/\"\n"},
-					{Path: "/Users/agent/.codex/auth.json", Mode: 0o600, Contents: "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"" + IDToken +
+					{Path: home + "/.codex/auth.json", Mode: 0o600, Contents: "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"" + IDToken +
 						"\",\"access_token\":\"" + AccessToken + "\",\"refresh_token\":\"" + rt + "\",\"account_id\":\"" + AccountID +
 						"\"},\"last_refresh\":\"" + LastRefresh + "\"}\n"},
 				},
@@ -232,17 +234,17 @@ func codex() Preset {
 				Tokens: []proxy.TokenRoute{{Path: refresh, Placeholders: []string{rt}, RefreshToken: rt, ExpiresIn: 365 * 24 * time.Hour}},
 			},
 			{
-				// S1 measured CODEX_API_KEY with openai_base_url .../v1 (POST
-				// /v1/responses, Bearer). OPENAI_API_KEY is the variable the
-				// ruling names; both are set. PROVISIONAL (unmeasured): that
+				// Measured: CODEX_API_KEY with openai_base_url .../v1 (POST
+				// /v1/responses, Bearer). OPENAI_API_KEY is the documented
+				// variable; both are set. PROVISIONAL (unmeasured): that
 				// OPENAI_API_KEY alone is read, and a real key's behaviour.
 				Provider: ProviderOpenAI, Kind: creds.KindAPIKey, Key: KeyOpenAI,
 				Env:   map[string]string{"OPENAI_API_KEY": key, "CODEX_API_KEY": key},
-				Files: []File{{Path: "/Users/agent/.codex/config.toml", Mode: 0o600, Contents: "openai_base_url = \"" + proxyURL + "/openai/v1\"\n"}},
+				Files: []File{{Path: home + "/.codex/config.toml", Mode: 0o600, Contents: "openai_base_url = \"" + proxyURL + "/openai/v1\"\n"}},
 				Route: route(ProviderOpenAI, "https://api.openai.com", "Authorization", key, proxy.CodexAPIKeyPaths()),
 			},
 		},
-		GuestHome: "/Users/agent/.codex",
+		GuestHome: home + "/.codex",
 		Settings:  []string{".codex/AGENTS.md"},
 	}
 }
@@ -253,7 +255,7 @@ func codex() Preset {
 // A Claude subscription used through pi is a third-party harness, so
 // Anthropic bills it as extra usage, per token, not against the Claude
 // plan limits (pi itself warns of this). The run prints that to the owner.
-func pi() Preset {
+func pi(home string) Preset {
 	const (
 		tok = "sk-ant-oat01-brig-placeholder-pi"
 		key = "sk-ant-api03-brig-placeholder-pi"
@@ -267,7 +269,7 @@ func pi() Preset {
 		Files: []File{
 			// PROVISIONAL (unmeasured): the openai provider's baseUrl, and
 			// that pi appends /responses to it.
-			{Path: "/Users/agent/.pi/agent/models.json", Mode: 0o600, Contents: "{\"providers\":{\"anthropic\":{\"baseUrl\":\"" + proxyURL + "/anthropic\"}," +
+			{Path: home + "/.pi/agent/models.json", Mode: 0o600, Contents: "{\"providers\":{\"anthropic\":{\"baseUrl\":\"" + proxyURL + "/anthropic\"}," +
 				"\"openai-codex\":{\"baseUrl\":\"" + proxyURL + "/chatgpt/backend-api\"}," +
 				"\"openai\":{\"baseUrl\":\"" + proxyURL + "/openai/v1\"}}}\n"},
 		},
@@ -286,7 +288,7 @@ func pi() Preset {
 			},
 			{
 				Provider: ProviderChatGPT, Kind: creds.KindOAuth, Key: KeyChatGPT,
-				Files: []File{{Path: "/Users/agent/.pi/agent/auth.json", Mode: 0o600, Contents: "{\"openai-codex\":{\"type\":\"oauth\",\"access\":\"" + AccessToken +
+				Files: []File{{Path: home + "/.pi/agent/auth.json", Mode: 0o600, Contents: "{\"openai-codex\":{\"type\":\"oauth\",\"access\":\"" + AccessToken +
 					"\",\"refresh\":\"brig-placeholder-pi-refresh\",\"expires\":" + farFutureMS + ",\"accountId\":\"" + AccountID + "\"}}\n"}},
 				Route: route(ProviderChatGPT, "https://chatgpt.com", "Authorization", jwt("pi"), proxy.PiChatGPTPaths()),
 			},
@@ -298,7 +300,7 @@ func pi() Preset {
 				Route: route(ProviderOpenAI, "https://api.openai.com", "Authorization", oai, proxy.CodexAPIKeyPaths()),
 			},
 		},
-		GuestHome: "/Users/agent/.pi/agent",
+		GuestHome: home + "/.pi/agent",
 		Settings:  []string{".pi/agent/AGENTS.md"},
 	}
 }

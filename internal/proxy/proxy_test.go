@@ -688,3 +688,26 @@ func TestRoutePathMethods(t *testing.T) {
 		noSecrets(t, m.method+" "+m.path, out, realTok)
 	}
 }
+
+// Each tunnel is logged, so brig setup can record the hosts its build
+// guest actually reached.
+func TestConnectLogsTunnels(t *testing.T) {
+	srv, _ := upstream(t, func(w http.ResponseWriter, r *http.Request, _ []byte) { fmt.Fprint(w, "tunnelled") })
+	allowed := strings.TrimPrefix(srv.URL, "https://")
+	var log syncBuf
+	_, cs := serve(t, Config{Allow: []string{allowed}, Log: &log, allowLocal: true, dialLocal: true})
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.Proxy = func(*http.Request) (*url.URL, error) { return url.Parse("http://10.0.2.100:3128") }
+	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", cs)
+	}
+	resp, err := (&http.Client{Transport: tr}).Get(srv.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if want := "proxy: CONNECT " + allowed + ": tunnel opened"; !strings.Contains(log.String(), want) {
+		t.Fatalf("log = %q, want it to contain %q", log.String(), want)
+	}
+}

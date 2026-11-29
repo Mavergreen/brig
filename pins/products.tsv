@@ -1,0 +1,25 @@
+# What brig setup builds the prepared 10.9 image from: each a Mavergreen
+# release asset, verified against the sha256 in that release's SHA256SUMS.
+# Columns: name repo tag asset sha256. The .pkg rows install in this order,
+# each after what its preinstall requires (shipyard needs cmake; clang22
+# needs sdk109, which brig setup installs with longboat right after it). A changed row
+# makes the prepared image stale: brig says so and brig setup rebuilds it.
+name	repo	tag	asset	sha256
+packer-plugin-macosx	Mavergreen/packer-plugin-macosx	v0.20261105.14	packer-plugin-macosx_v0.20261105.14_x5.0_linux_amd64.zip	7bdcbd336447c325edf364daab7ed553d57a0bbe4c47310be2d905d827827a02
+packer-plugin-macosx-mavericks-template	Mavergreen/packer-plugin-macosx	v0.20261105.14	packer-plugin-macosx_v0.20261105.14_mavericks_template.zip	f578448d5f37391660f7ce9b8b5a692a3bcf1f479c96352b3b041d87bd4bdc20
+packer-plugin-macosx-mavericks-aquatransport-template	Mavergreen/packer-plugin-macosx	v0.20261105.14	packer-plugin-macosx_v0.20261105.14_mavericks-aquatransport_template.zip	e15a9db401649c40072a833d2e6d9a2c5bb4b28d68f1a36c7f40b918c148e80c
+avxemu	Mavergreen/avxemu	20261024.1	avxemu-20261024.1.pkg	f26befdfc4304b6e28d0f29a25d78d8c4d080c17a129768eea9e5b1d93137128
+recaulk	Mavergreen/recaulk	20261128.1	recaulk-20261128.1.pkg	a55190fc462f56efb0aa767c1b580751ddb1f99e736af7954179afbfb2388434
+libcxx22	Mavergreen/clang-22	22.1.8-mavericks.33	libcxx22-22.1.8-mavericks.33.pkg	a299b5f22163f75527363194aacd382c22fbe4575b7f04bf626de8a91ff262c2
+icu	Mavergreen/icu	79.1-mavericks.1	icu-79.1-mavericks.1.pkg	1bbd97918b892759e953c6e281c2a666470d6f386ab7a75f99c982e9fa101c9f
+claude-code	Mavergreen/claude-code	20261012.13	claude-code-20261012.13.pkg	22fda2cd9e9d7764f8843e8b1e0ac2573ef4333a53e016e4cbef5eef99db62be
+rg	Mavergreen/rg	16.0.0-mavericks.7	rg-16.0.0-mavericks.7.pkg	3bd2230bc2c87ff67c025620075e65cafb03f63362b788ac7c2a7f8b6f1398b4
+ed25519	Mavergreen/ed25519	20221003-mavericks.17	ed25519-20221003-mavericks.17.pkg	eddf4a883459a3172be1b58a538edae09505564d2bed85ad7065fe7769b049e0
+codex-cli	Mavergreen/codex-cli	20261017.2	codex-cli-20261017.2.pkg	6cc94bec9ea8c243db3dc4389fb27efe148b323e6136d5f437cf2d9c92f328a0
+node24	Mavergreen/nodejs-24	24.22.3-mavericks.3	nodejs-24.22.3-mavericks.3.pkg	e58e0b136289ba27aca53191eff4e528ce28c4816684fc588a040246e03f0845
+fd	Mavergreen/fd	10.5.0-mavericks.23	fd-10.5.0-mavericks.23.pkg	8f999c6f93689469ab29408bc5f441829e643684a9d78cfc9ea307c60f963423
+pi	Mavergreen/pi	1.6.1-mavericks.1	pi-1.6.1-mavericks.1.pkg	08895fdf5ed0106f5a50483755b14234953892db52fbfb24a4d7c3a8c9bc968b
+cmake	Mavergreen/cmake	4.5.1-mavericks.2	cmake-4.5.1-mavericks.2.pkg	2bffd925786763412871253965963b5ff0b014de3ffc721ad4060ef7f1b1b626
+shipyard	Mavergreen/shipyard	v1.0.976	mavericks-shipyard-1.0.976.pkg	fcc0c3f57afd08b326c1b54774b6f6c96688791ddeeaccdfc8e20d8769ad9efa
+longboat	Mavergreen/longboat	20261027.15	longboat-20261027.15.pkg	237ededd5d4f30ee5464c458b68235f7845fedaa87c8f6d2a23b853e506270a5
+clang22	Mavergreen/clang-22	22.1.8-mavericks.33	mavericks-clang-22-native-22.1.8-mavericks.33.pkg	328d27448902d0ce3812cdf65e292e643556e92097e68289c8c1121ff7430699

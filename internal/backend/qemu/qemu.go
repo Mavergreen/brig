@@ -24,7 +24,7 @@ import (
 // Config is the backend's guest and host facts.
 type Config struct {
 	AdminUser   string        // guest user brig sshes in as; default "brigadmin"
-	AgentUser   string        // owner of a Mount; default "agent"
+	AgentUser   string        // owner of a Mount, the guest user (named after the host user); no default
 	Firmware    Firmware      // zero: FirmwareBeside(the session's Image)
 	BootTimeout time.Duration // QEMU start until ssh answers; default 300 s
 	StopTimeout time.Duration // guest shutdown until QEMU exits; default 60 s
@@ -36,9 +36,6 @@ type qemuBackend struct{ cfg Config }
 func New(cfg Config) backend.Backend {
 	if cfg.AdminUser == "" {
 		cfg.AdminUser = "brigadmin"
-	}
-	if cfg.AgentUser == "" {
-		cfg.AgentUser = "agent"
 	}
 	if cfg.BootTimeout <= 0 {
 		cfg.BootTimeout = 300 * time.Second
@@ -384,8 +381,11 @@ func (q *session) CopyOut(ctx context.Context, guest, host string) error {
 }
 
 // Mount mounts the NFSv3 export a Forward serves at guestIP on guestPath,
-// owned by the agent user.
+// owned by Config.AgentUser (the guest user, named after the host user).
 func (q *session) Mount(ctx context.Context, guestIP, guestPath string) error {
+	if q.cfg.AgentUser == "" {
+		return errors.New("qemu: Mount needs Config.AgentUser, the guest user who owns the mount")
+	}
 	var out bytes.Buffer
 	code, err := q.ssh(ctx, false, mountCommand(guestIP, guestPath, q.cfg.AgentUser), nil, &out, &out)
 	if err != nil {

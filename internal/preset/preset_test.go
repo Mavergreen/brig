@@ -10,9 +10,12 @@ import (
 	"github.com/Mavergreen/brig/internal/proxy"
 )
 
+// testHome is a guest user's home; the user takes the host's name.
+const testHome = "/Users/someone"
+
 func mustGet(t *testing.T, name string) Preset {
 	t.Helper()
-	p, ok := Get(name)
+	p, ok := Get(name, testHome)
 	if !ok {
 		t.Fatalf("no preset %q", name)
 	}
@@ -51,8 +54,8 @@ func jwtHas(tok, s string) bool {
 	return err == nil && strings.Contains(string(b), s)
 }
 
-// R26: a placeholder has the shape of the real credential, so the agent
-// takes the auth path S1 measured, and names itself as a placeholder.
+// A placeholder has the shape of the real credential, so the agent
+// takes the measured auth path, and names itself as a placeholder.
 func TestSwapPresetsUsePlaceholder(t *testing.T) {
 	prefixes := map[string]string{
 		ProviderAnthropic + "/" + creds.KindToken:  "sk-ant-oat01-",
@@ -155,7 +158,7 @@ func TestEnvAndBaseURLs(t *testing.T) {
 			files = append(files, a.Files...)
 		}
 		for _, f := range files {
-			if !strings.HasPrefix(f.Path, "/Users/agent/") || f.Mode == 0 || f.Mode&0o077 != 0 {
+			if !strings.HasPrefix(f.Path, testHome+"/") || f.Mode == 0 || f.Mode&0o077 != 0 {
 				t.Errorf("%s file %s mode %o", p.Name, f.Path, f.Mode)
 			}
 		}
@@ -222,7 +225,26 @@ func TestRunHasNoNetwork(t *testing.T) {
 }
 
 func TestUnknownPreset(t *testing.T) {
-	if _, ok := Get("x"); ok {
+	if _, ok := Get("x", testHome); ok {
 		t.Error("Get(x) found")
+	}
+}
+
+// Every guest path is under the home Get is given: none is fixed.
+func TestPresetPathsFollowTheHome(t *testing.T) {
+	for _, n := range []string{"claude", "codex", "pi"} {
+		p, _ := Get(n, "/Users/another")
+		if !strings.HasPrefix(p.GuestHome, "/Users/another/") {
+			t.Errorf("%s GuestHome %s", n, p.GuestHome)
+		}
+		files := slices.Clone(p.Files)
+		for _, a := range p.Auth {
+			files = append(files, a.Files...)
+		}
+		for _, f := range files {
+			if !strings.HasPrefix(f.Path, "/Users/another/") || strings.Contains(f.Path, testHome) {
+				t.Errorf("%s file %s", n, f.Path)
+			}
+		}
 	}
 }

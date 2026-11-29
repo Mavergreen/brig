@@ -167,3 +167,15 @@ func TestRootReadWritable(t *testing.T) {
 		t.Errorf("Stat through Root: %v", err)
 	}
 }
+
+func TestCheckSetupEveryTool(t *testing.T) {
+	if err := CheckSetup(allTools); err != nil {
+		t.Fatalf("CheckSetup with every tool: %v", err)
+	}
+	for _, tool := range []string{"ssh-keygen", "dmg2img", "mkfs.hfsplus", "gcc", "mcopy"} {
+		r := refusal(t, CheckSetup(toolsWithout(tool)))
+		if !strings.Contains(r.What, tool) || r.Fix == "" {
+			t.Errorf("missing %s: %+v, want it named with a fix", tool, r)
+		}
+	}
+}

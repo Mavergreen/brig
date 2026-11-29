@@ -1,6 +1,7 @@
 package qemu
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -199,10 +200,10 @@ func TestRemoteCommand(t *testing.T) {
 			"true"},
 		{"admin with env", backend.ExecSpec{Argv: []string{"sh", "-c", "echo $B"}, Env: map[string]string{"B": "x y", "A": "1"}},
 			"env A=1 'B=x y' sh -c 'echo $B'"},
-		{"other user", backend.ExecSpec{User: "agent", Argv: []string{"claude", "it's"}, Env: map[string]string{"HOME": "/Users/agent"}},
-			`sudo -n -u agent -H -- /bin/bash -lc 'cd && exec "$0" "$@"' env HOME=/Users/agent claude 'it'\''s'`},
-		{"other user no env", backend.ExecSpec{User: "agent", Argv: []string{"id"}},
-			`sudo -n -u agent -H -- /bin/bash -lc 'cd && exec "$0" "$@"' id`},
+		{"other user", backend.ExecSpec{User: "someone", Argv: []string{"claude", "it's"}, Env: map[string]string{"HOME": "/Users/someone"}},
+			`sudo -n -u someone -H -- /bin/bash -lc 'cd && exec "$0" "$@"' env HOME=/Users/someone claude 'it'\''s'`},
+		{"other user no env", backend.ExecSpec{User: "someone", Argv: []string{"id"}},
+			`sudo -n -u someone -H -- /bin/bash -lc 'cd && exec "$0" "$@"' id`},
 	} {
 		if got := remoteCommand("brigadmin", c.e); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
@@ -211,10 +212,10 @@ func TestRemoteCommand(t *testing.T) {
 }
 
 func TestMountCommand(t *testing.T) {
-	got := mountCommand("10.0.2.101", "/Users/agent/work", "agent")
-	want := "sudo -n mkdir -p /Users/agent/work && " +
-		"sudo -n mount_nfs -o vers=3,tcp,port=2049,mountport=2049,nolocks,locallocks 10.0.2.101:/ /Users/agent/work && " +
-		"sudo -n chown agent /Users/agent/work"
+	got := mountCommand("10.0.2.101", "/Users/someone/work", "someone")
+	want := "sudo -n mkdir -p /Users/someone/work && " +
+		"sudo -n mount_nfs -o vers=3,tcp,port=2049,mountport=2049,nolocks,locallocks 10.0.2.101:/ /Users/someone/work && " +
+		"sudo -n chown someone /Users/someone/work"
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
@@ -250,4 +251,17 @@ func containsRun(s, run []string) bool {
 		}
 	}
 	return false
+}
+
+// The guest user takes the host user's name, so there is no default
+// owner for a mount: Mount refuses without one, before any ssh.
+func TestMountNeedsAnAgentUser(t *testing.T) {
+	q := New(Config{}).(*qemuBackend)
+	if q.cfg.AgentUser != "" {
+		t.Fatalf("AgentUser defaulted to %q", q.cfg.AgentUser)
+	}
+	s := &session{cfg: q.cfg}
+	if err := s.Mount(context.Background(), "10.0.2.101", "/Users/someone/work"); err == nil {
+		t.Fatal("Mount without an AgentUser went ahead")
+	}
 }

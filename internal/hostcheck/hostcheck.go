@@ -130,3 +130,25 @@ func isYes(v []byte) bool {
 	s := strings.TrimSpace(string(v))
 	return s == "Y" || s == "1"
 }
+
+// setupTools are what brig setup needs beyond Check's: ssh-keygen for the
+// admin key, the plugin's prerequisites (packer-plugin-macosx's README)
+// and mtools for the OpenCore image's fixed resolution.
+var setupTools = []struct{ name, fix string }{
+	{"ssh-keygen", "install the OpenSSH client"},
+	{"dmg2img", "install dmg2img"},
+	{"mkfs.hfsplus", "install hfsprogs (Debian and Ubuntu), which has mkfs.hfsplus"},
+	{"gcc", "install gcc (13 through 16 are known to work with packer-plugin-macosx)"},
+	{"mcopy", "install mtools"},
+}
+
+// CheckSetup looks up the tools brig setup needs beyond Check's and
+// returns the first missing one as a *Refusal.
+func CheckSetup(lookPath func(string) (string, error)) error {
+	for _, t := range setupTools {
+		if _, err := lookPath(t.name); err != nil {
+			return &Refusal{What: t.name + " is not on PATH (brig setup needs it)", Fix: t.fix}
+		}
+	}
+	return nil
+}

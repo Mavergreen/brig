@@ -1,0 +1,220 @@
+package image
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Mavergreen/brig/internal/paths"
+)
+
+func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func TestFetchVerifies(t *testing.T) {
+	body := []byte("a package")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	defer srv.Close()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "x.pkg")
+
+	if err := fetch(context.Background(), srv.Client(), srv.URL, dst, sum([]byte("other"))); err == nil {
+		t.Fatal("fetch accepted bytes that don't match the sha256")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("a refused fetch left %s (%v)", dst, err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Fatalf("a refused fetch left %d files", len(ents))
+	}
+	if err := fetch(context.Background(), srv.Client(), srv.URL, dst, sum(body)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst); !bytes.Equal(b, body) {
+		t.Fatalf("fetched %q", b)
+	}
+}
+
+func TestCachedChecksTheSum(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "x")
+	os.WriteFile(p, []byte("abc"), 0o644)
+	if !cached(p, sum([]byte("abc"))) {
+		t.Error("cached refused a matching file")
+	}
+	if cached(p, sum([]byte("abd"))) {
+		t.Error("cached accepted a file that doesn't match")
+	}
+	if cached(filepath.Join(dir, "missing"), sum(nil)) {
+		t.Error("cached accepted a missing file")
+	}
+}
+
+func zipOf(t *testing.T, files map[string]string) string {
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for n, c := range files {
+		f, err := w.Create(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Write([]byte(c))
+	}
+	w.Close()
+	p := filepath.Join(t.TempDir(), "x.zip")
+	os.WriteFile(p, b.Bytes(), 0o644)
+	return p
+}
+
+func TestUnzipStrips(t *testing.T) {
+	z := zipOf(t, map[string]string{"templates/mavericks/a.pkr.hcl": "a", "templates/mavericks/verify.sh": "v"})
+	dst := t.TempDir()
+	if err := unzip(z, "templates/mavericks/", dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "a.pkr.hcl")); string(b) != "a" {
+		t.Fatalf("a.pkr.hcl = %q", b)
+	}
+}
+
+func TestUnzipRefusesEscapes(t *testing.T) {
+	for _, n := range []string{"templates/mavericks/../../x", "other/x", "/etc/x"} {
+		z := zipOf(t, map[string]string{n: "x"})
+		if err := unzip(z, "templates/mavericks/", t.TempDir()); err == nil {
+			t.Errorf("unzip accepted %q", n)
+		}
+	}
+}
+
+func boxOf(t *testing.T, files map[string]string) string {
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+	tw := tar.NewWriter(gz)
+	for n, c := range files {
+		tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: int64(len(c)), Typeflag: tar.TypeReg})
+		tw.Write([]byte(c))
+	}
+	tw.Close()
+	gz.Close()
+	p := filepath.Join(t.TempDir(), "x.box")
+	os.WriteFile(p, b.Bytes(), 0o644)
+	return p
+}
+
+func TestUnpackBox(t *testing.T) {
+	box := boxOf(t, map[string]string{"./box_0.img": "disk", "metadata.json": "{}", "OVMF_CODE.fd": "c"})
+	dst := t.TempDir()
+	if err := unpackBox(box, dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "box_0.img")); string(b) != "disk" {
+		t.Fatalf("box_0.img = %q", b)
+	}
+	for _, n := range []string{"../x", "a/b", "/x"} {
+		if err := unpackBox(boxOf(t, map[string]string{n: "x"}), t.TempDir()); err == nil {
+			t.Errorf("unpackBox accepted %q", n)
+		}
+	}
+}
+
+const plist = `<dict>
+	<key>Output</key>
+	<dict>
+		<key>Resolution</key>
+		<string>1280x800@32</string>
+		<key>TextRenderer</key>
+		<string>BuiltinGraphics</string>
+	</dict>
+</dict>`
+
+func TestSetResolution(t *testing.T) {
+	got, err := setResolution([]byte(plist), "1440x900@32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Replace(plist, "1280x800@32", "1440x900@32", 1); string(got) != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if _, err := setResolution([]byte("<dict></dict>"), "1440x900@32"); err == nil {
+		t.Error("setResolution accepted a plist with no Resolution key")
+	}
+	twice := plist + plist
+	if _, err := setResolution([]byte(twice), "1440x900@32"); err == nil {
+		t.Error("setResolution accepted a plist with two Resolution keys")
+	}
+}
+
+func TestFirstPartitionOffset(t *testing.T) {
+	img := make([]byte, 64*512)
+	hdr := img[512:]
+	copy(hdr, "EFI PART")
+	binary.LittleEndian.PutUint64(hdr[72:], 2) // entries at LBA 2
+	entry := img[2*512:]
+	copy(entry, bytes.Repeat([]byte{1}, 16)) // a type GUID: in use
+	binary.LittleEndian.PutUint64(entry[32:], 2048)
+	p := filepath.Join(t.TempDir(), "oc.img")
+	os.WriteFile(p, img, 0o644)
+	off, err := firstPartitionOffset(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off != 2048*512 {
+		t.Fatalf("offset %d, want %d", off, 2048*512)
+	}
+	copy(img[512:], "NOT GPT!")
+	os.WriteFile(p, img, 0o644)
+	if _, err := firstPartitionOffset(p); err == nil {
+		t.Error("firstPartitionOffset accepted a disk with no GPT")
+	}
+}
+
+func TestPackerVars(t *testing.T) {
+	v := baseVars("/k/brigadmin")
+	for _, want := range []string{
+		"user=brigadmin", "authorized_key=/k/brigadmin.pub", "ssh_private_key_file=/k/brigadmin",
+		"updates=security", "cpu=SandyBridge,vendor=GenuineIntel,-x2apic,-tsc-deadline,enforce",
+		"accelerator=kvm", "headless=true",
+	} {
+		if !hasVar(v, want) {
+			t.Errorf("base vars %v lack %s", v, want)
+		}
+	}
+	l := layerVars("/k/brigadmin", "/w/base-box")
+	for _, want := range []string{"base_box=/w/base-box", "user=brigadmin", "ssh_private_key_file=/k/brigadmin", "accelerator=kvm", "headless=true"} {
+		if !hasVar(l, want) {
+			t.Errorf("layer vars %v lack %s", l, want)
+		}
+	}
+	if hasVar(l, "authorized_key=/k/brigadmin.pub") {
+		t.Error("the layer template has no authorized_key variable")
+	}
+}
+
+func hasVar(args []string, kv string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-var" && args[i+1] == kv {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCheckCachePath(t *testing.T) {
+	if err := checkCachePath(paths.Dirs{Data: "/home/u/.local/share/brig"}); err != nil {
+		t.Errorf("this host's data dir: %v", err)
+	}
+	long := paths.Dirs{Data: "/home/someone-with-a-long-name/.local/share/brig"}
+	if err := checkCachePath(long); err == nil {
+		t.Errorf("%s: accepted", long.Data)
+	}
+}
