@@ -152,6 +152,18 @@ func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 	return r
 }
 
+// enterIfRunning presses Enter if the shell hasn't exited a moment
+// after a kill at its prompt. A dying job can be reaped only after
+// PROMPT_COMMAND has looked (most often on one CPU), and bash up to 5.2
+// looks again only at the next prompt.
+func (r *shellRun) enterIfRunning() {
+	select {
+	case <-r.done:
+	case <-time.After(2 * time.Second):
+		r.send("\n")
+	}
+}
+
 // login is the arguments for an interactive bash that starts as
 // loginShell does, from ~/.bash_profile, but reads none of the host's
 // startup files (/etc/profile, and Debian's /etc/bash.bashrc, which
@@ -262,8 +274,25 @@ func TestLoginShellKillJobOutright(t *testing.T) {
 	r.send("\x1a")
 	r.waitOut(i, "P$ ")
 	r.send("kill -9 %1\n")
+	r.enterIfRunning()
 	if code := r.exit(); code != 137 {
 		t.Errorf("exit %d; output %q", code, r.out)
+	}
+}
+
+// Other signals sent to the stopped command give their own status,
+// whether bash still has it or (5.3, having told the user) not.
+func TestLoginShellSignalJob(t *testing.T) {
+	for sig, want := range map[string]int{"HUP": 129, "QUIT": 131, "USR1": 138, "TERM": 143} {
+		r := startShell(t, "", "sh", "-c", "echo up; sleep 30")
+		i := r.waitOut(0, "up")
+		r.send("\x1a")
+		r.waitOut(i, "P$ ")
+		r.send("kill -" + sig + " %1; kill -CONT %1\n")
+		r.enterIfRunning()
+		if code := r.exit(); code != want {
+			t.Errorf("%s: exit %d, want %d; output %q", sig, code, want, r.out)
+		}
 	}
 }
 

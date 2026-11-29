@@ -72,10 +72,10 @@ func shellScript(home, id, work, exitFile, keys string, argv []string) string {
 // control, so a command run from one couldn't be stopped; and bash
 // 3.2 to 5.2 doesn't say a job stopped there, so brig does).
 //
-// Before each later prompt, __brig_done looks at it: once it has
-// recorded a status, or has died without one (killed outright: the
-// status is then the one wait gives, 137 for SIGKILL), the shell exits
-// with that status. It hangs up the user's own stopped jobs first: bash
+// Whenever a child dies, and before each later prompt, __brig_done
+// looks at it: once it has recorded a status, or has died without one
+// (killed outright: the status is then the one wait gives, 137 for
+// SIGKILL), the shell exits with that status. It hangs up the user's own stopped jobs first: bash
 // 5 would on that exit, but 3.2 would refuse it ("There are stopped
 // jobs"). If the user leaves the shell with the command still stopped
 // (bash warns once, then hangs it up), the status is 128+SIGHUP.
@@ -99,29 +99,54 @@ func runScript(work, exitFile, keys string, argv []string) string {
 	b.WriteString("trap __brig_exit EXIT\n")
 	// What jobs says goes through a file (__brig_jobs): in bash 3.2 a
 	// $(...) subshell has no jobs. The command's state is read by its
-	// process group (__brig_pid) among the running and the stopped jobs:
-	// bash words it by OS (Stopped; Suspended: 18 on macOS). Telling of
-	// a job that died, jobs forgets it, so wait can't give its status:
-	// "Killed" is 137.
+	// process group (__brig_pid) among the running and the stopped jobs,
+	// not from jobs' wording (Stopped; Suspended: 18 on macOS).
+	//
+	// __brig_alive says whether the command is still running or stopped.
+	// bash's word for it can be stale: a job killed while stopped still
+	// reads "Stopped" after its processes died, until bash next waits
+	// for a child of its own (and kill %1 has it tell "Stopped" again,
+	// clearing that it was told). So it waits for one first, $(:), which
+	// collects every child that has died; a kill -0 of the job's group
+	// would itself have bash tell the stop again.
+	//
+	// Once it has died without a record, __brig_code is what it died of:
+	// the status wait gives, while bash still has it; bash 5.3 forgets it
+	// once it has told the user the job died, which it may do before
+	// PROMPT_COMMAND. Then it is the wrapper's: it records the signals
+	// kill sends as the command's status, and SIGHUP beside it (so a
+	// dropped ssh still leaves no record); one it can't record is taken
+	// for SIGKILL: 137.
 	b.WriteString(`__brig_jobs() { jobs "$@" >"$__brig_status.jobs" 2>&1; }
-__brig_is() { __brig_jobs "$1" -p; grep -qx "$__brig_pid" "$__brig_status.jobs"; }
-__brig_done() {
-	local c p
-	if [ ! -s "$__brig_status" ]; then
-		__brig_jobs -l %1
-		case $(cat "$__brig_status.jobs") in
-		*Killed*) __brig_code=137 ;;
-		*)
-			__brig_is -r && return
-			wait %1 2>/dev/null
-			c=$?
-			__brig_is -s && return
-			[ "$c" != 127 ] && __brig_code=$c
-			;;
-		esac
+__brig_has() {
+	local p
+	while read -r p; do [ "$p" = "$__brig_pid" ] && return 0; done <"$__brig_status.jobs"
+	return 1
+}
+__brig_alive() {
+	local c
+	[ -n "$__brig_pid" ] || return 1
+	: "$(:)"
+	__brig_jobs -rp
+	__brig_has && return 0
+	__brig_jobs -sp
+	__brig_has && return 0
+	wait %1 2>/dev/null
+	c=$?
+	if [ "$c" != 127 ]; then
+		__brig_code=$c
+	elif [ -s "$__brig_status.hup" ]; then
+		__brig_code=129
+	else
+		__brig_code=137
 	fi
+	return 1
+}
+__brig_done() {
+	local p
+	[ -s "$__brig_status" ] || ! __brig_alive || return
 	__brig_jobs -ps
-	for p in $(cat "$__brig_status.jobs"); do kill -HUP -"$p"; kill -CONT -"$p"; done 2>/dev/null
+	while read -r p; do kill -HUP -"$p"; kill -CONT -"$p"; done <"$__brig_status.jobs" 2>/dev/null
 	disown -a
 	exit
 }
@@ -131,11 +156,15 @@ __brig_done() {
 		words = append(words, word(a))
 	}
 	// The stop is told once: bash 5.3 says it itself, 3.2 to 5.2 don't,
-	// so __brig_run tells it only if jobs -n (not yet told) has it.
-	b.WriteString("__brig_run() {\n\tPROMPT_COMMAND=__brig_done\n\t" + strings.Join(words, " ") + "\n" + `	__brig_jobs -n
+	// so __brig_run tells it only if jobs -n (not yet told) has it. A
+	// command that died outright in the foreground is no job: its status
+	// is the one it gave.
+	b.WriteString("__brig_run() {\n\tPROMPT_COMMAND=__brig_done\n\t" + strings.Join(words, " ") + "\n" + `	__brig_last=$?
+	__brig_jobs -n
 	__brig_stop=$(cat "$__brig_status.jobs")
 	__brig_jobs -p %1
 	__brig_pid=$(cat "$__brig_status.jobs")
+	[ -n "$__brig_pid" ] || __brig_code=$__brig_last
 	__brig_done
 	[ -n "$__brig_stop" ] && echo "$__brig_stop"
 }
