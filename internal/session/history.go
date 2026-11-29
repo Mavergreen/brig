@@ -243,21 +243,28 @@ func writeAtomic(dst string, b []byte, perm os.FileMode) error {
 	if err == nil {
 		want, err = f.Stat()
 	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
 	if err != nil {
+		f.Close()
 		os.Remove(tmp)
 		return fmt.Errorf("session: replacing %s: %w", dst, err)
 	}
+	// f stays open until the check: an open file's inode isn't freed, so
+	// a file swapped in for tmp can't be given it (ext4 reuses a freed
+	// inode at once) and pass for brig's.
 	beforeRename(tmp)
 	if err := os.Rename(tmp, dst); err != nil {
+		f.Close()
 		os.Remove(tmp)
 		return fmt.Errorf("session: replacing %s: %w", dst, err)
 	}
 	if got, err := os.Lstat(dst); err != nil || !os.SameFile(got, want) {
+		f.Close()
 		os.Remove(dst)
 		return fmt.Errorf("session: replacing %s: the file changed before it was moved into place (another session of this folder?)", dst)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(dst)
+		return fmt.Errorf("session: replacing %s: %w", dst, err)
 	}
 	return nil
 }

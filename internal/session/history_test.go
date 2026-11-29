@@ -19,7 +19,9 @@ func TestWriteAtomicCatchesASwappedTemp(t *testing.T) {
 	dst := filepath.Join(dir, "config.toml")
 	saved := beforeRename
 	defer func() { beforeRename = saved }()
+	pinned := false
 	beforeRename = func(tmp string) {
+		pinned = heldOpen(t, tmp)
 		os.Remove(tmp)
 		os.Symlink("evil.toml", tmp)
 	}
@@ -30,6 +32,12 @@ func TestWriteAtomicCatchesASwappedTemp(t *testing.T) {
 	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
 		t.Errorf("the swapped-in link is still at %s: %v", dst, err)
 	}
+	// The check compares inodes, and a filesystem that hands a freed
+	// inode straight back (ext4) would give the link the temp file's:
+	// brig holds the file open, so its inode can't be freed.
+	if !pinned {
+		t.Error("the temp file was not held open across the rename")
+	}
 	beforeRename = func(string) {}
 	if err := writeAtomic(dst, []byte("brig's\n"), 0o640); err != nil {
 		t.Fatal(err)
@@ -37,4 +45,23 @@ func TestWriteAtomicCatchesASwappedTemp(t *testing.T) {
 	if fi, _ := os.Lstat(dst); !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o640 {
 		t.Errorf("mode %v", fi.Mode())
 	}
+}
+
+// heldOpen says whether this process has path's file open.
+func heldOpen(t *testing.T, path string) bool {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("no /proc/self/fd: %v", err)
+	}
+	for _, fd := range fds {
+		if o, err := os.Stat(filepath.Join("/proc/self/fd", fd.Name())); err == nil && os.SameFile(o, fi) {
+			return true
+		}
+	}
+	return false
 }
