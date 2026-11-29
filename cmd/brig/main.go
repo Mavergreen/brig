@@ -3,7 +3,9 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"runtime/debug"
 )
 
 const usage = `usage: brig <command> [args]
@@ -15,6 +17,7 @@ const usage = `usage: brig <command> [args]
   brig [flags] codex [args...]    run Codex
   brig [flags] pi [args...]       run pi
   brig run [flags] CMD [args...]  run any command, with no network
+  brig --version             print brig's version
 
 Flags go before the agent; everything after it goes to the agent unchanged.
 
@@ -27,21 +30,58 @@ Flags go before the agent; everything after it goes to the agent unchanged.
   --forge               refused: needs git in the guest, which waits on a family git product
 `
 
+// version is brig's release, set by the release build with
+// -ldflags "-X main.version=<release>". An unstamped build is "dev",
+// followed by the commit it was built from when Go recorded one.
+var version = "dev"
+
+func versionLine() string {
+	v := version
+	if v == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			var rev, dirty string
+			for _, s := range bi.Settings {
+				switch s.Key {
+				case "vcs.revision":
+					rev = s.Value
+				case "vcs.modified":
+					if s.Value == "true" {
+						dirty = "+dirty"
+					}
+				}
+			}
+			if len(rev) >= 12 {
+				v += " (" + rev[:12] + dirty + ")"
+			}
+		}
+	}
+	return "brig " + v + "\n"
+}
+
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// command runs brig with args (the command line after "brig") and is its
+// exit status.
+func command(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		fmt.Fprint(stderr, usage)
+		return 2
 	}
-	switch os.Args[1] {
+	switch args[0] {
 	case "setup":
-		os.Exit(setup(os.Args[2:], os.Stdout, os.Stderr))
+		return setup(args[1:], stdout, stderr)
 	case "login":
-		os.Exit(runLogin(os.Args[2:], os.Stderr))
+		return runLogin(args[1:], stderr)
 	case "teleport":
-		os.Exit(runTeleport(os.Args[2:], os.Stdout, os.Stderr))
+		return runTeleport(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
-		fmt.Fprint(os.Stdout, usage)
-		os.Exit(0)
+		fmt.Fprint(stdout, usage)
+		return 0
+	case "--version", "version":
+		fmt.Fprint(stdout, versionLine())
+		return 0
 	}
-	os.Exit(runSession(os.Args[1:], os.Stdout, os.Stderr))
+	return runSession(args, stdout, stderr)
 }

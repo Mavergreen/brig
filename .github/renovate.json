@@ -1,4 +1,28 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>Mavergreen/shipyard"]
+  "extends": ["github>Mavergreen/shipyard"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "pins/products.tsv rows whose tag is a family port's <upstream>-mavericks.N. Renovate moves the tag column only: the asset name and its sha256 come from the new release's SHA256SUMS, which Renovate cannot compute, and ci.yml's pins job stays red until both are filled in (INGREDIENTS.md).",
+      "managerFilePatterns": ["/^pins/products\\.tsv$/"],
+      "matchStrings": ["\\t(?<depName>Mavergreen/[A-Za-z0-9._-]+)\\t(?<currentValue>[0-9][0-9.]*-mavericks\\.[0-9]+)\\t"],
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "regex:^(?<major>\\d+)(?:\\.(?<minor>\\d+))?(?:\\.(?<patch>\\d+))?-mavericks\\.(?<build>\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "pins/products.tsv rows whose tag is a self-upstream YYYYMMDD.N, a vX.Y.Z or the plugin's v0.YYYYMMDD.N. The same tag-only move as the port rows above. The pattern takes any dotted number in the column after a Mavergreen repo as the tag, so every row must keep the tag in that column; the port rows' -mavericks.N tags don't match it, because their trailing tab doesn't follow the number.",
+      "managerFilePatterns": ["/^pins/products\\.tsv$/"],
+      "matchStrings": ["\\t(?<depName>Mavergreen/[A-Za-z0-9._-]+)\\t(?<currentValue>v?[0-9]+(?:\\.[0-9]+)*)\\t"],
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "A pin bump can build fine and still be wrong: CI never runs brig setup (about an hour of KVM per run), so nothing proves that the image the new pins make still builds, installs its products and passes setup's offline checks. A maintainer fills in the asset and sha256, runs brig setup and merges.",
+      "matchFileNames": ["pins/products.tsv"],
+      "automerge": false
+    }
+  ]
 }

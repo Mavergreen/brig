@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Vet and unit tests
+        run: bin/run-tests.sh
+      # spec: INGREDIENTS.md "Go modules" -- the archive ships THIRD_PARTY_LICENSES, so it must name every module the binary has
+      - name: THIRD_PARTY_LICENSES is current
+        run: sh build/third-party-licenses.sh --check
+
+  # spec: INGREDIENTS.md "The registry" -- Renovate moves a pin's tag but cannot compute its asset or sha256,
+  #       so every row is checked against its release's SHA256SUMS and a bump stays red until both are right
+  pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Every pin is in its release's SHA256SUMS
+        run: go test -count=1 -tags net ./pins/
+
+  required:
+    name: required (ci)
+    if: always()
+    needs: [test, pins]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Mavergreen/shipyard/.github/actions/required-gate@v1
+        with:
+          needs: ${{ toJSON(needs) }}

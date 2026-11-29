@@ -1,0 +1,13 @@
+brig is dedicated to the public domain.
+
+The authors waive all copyright and related or neighboring rights to this
+work, worldwide, under CC0 1.0 Universal:
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Where that dedication is not legally possible, this work is licensed under
+the WTFPL: http://www.wtfpl.net/
+
+This covers brig's own files only. The brig binary also contains Go's
+standard library and the third-party modules listed, each with its license,
+in THIRD_PARTY_LICENSES; internal/third_party/go-nfs is a vendored copy of
+go-nfs, under its own license beside it.

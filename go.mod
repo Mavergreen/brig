@@ -2,6 +2,8 @@ module github.com/Mavergreen/brig
 
 go 1.26
 
+toolchain go1.26.11
+
 require (
 	github.com/go-git/go-billy/v5 v5.6.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
