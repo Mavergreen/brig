@@ -27,6 +27,7 @@ import (
 	"github.com/Mavergreen/brig/internal/paths"
 	"github.com/Mavergreen/brig/internal/preset"
 	"github.com/Mavergreen/brig/internal/proxy"
+	"github.com/Mavergreen/brig/internal/testtmp"
 	"github.com/Mavergreen/brig/internal/workspace"
 )
 
@@ -253,20 +254,9 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// shortTemp is a temp dir with a path short enough for unix sockets.
-func shortTemp(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "brig-st-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	return dir
-}
-
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	root := shortTemp(t)
+	root := testtmp.Short(t)
 	e := &env{
 		t:      t,
 		d:      paths.Dirs{Config: filepath.Join(root, "c"), State: filepath.Join(root, "s"), Data: filepath.Join(root, "d")},

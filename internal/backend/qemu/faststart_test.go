@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Mavergreen/brig/internal/backend"
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
 // The fake QEMU is this test binary, run by the qemu-system-x86_64 stub
@@ -152,11 +153,7 @@ func newFast(t *testing.T) *fast { return newFastAt(t, "img") }
 // newFastAt keeps the image in a dir named img.
 func newFastAt(t *testing.T, img string) *fast {
 	t.Helper()
-	root, err := os.MkdirTemp("/tmp", "brig-fs-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(root) })
+	root := testtmp.Short(t)
 	f := &fast{t: t, state: filepath.Join(root, "s"), img: filepath.Join(root, img), log: filepath.Join(root, "log"), notes: new([]string)}
 	for _, d := range []string{f.img, filepath.Join(f.state, "sessions")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {

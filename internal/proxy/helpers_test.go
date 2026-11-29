@@ -12,12 +12,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
-// sockDir is a fresh directory of ours at mode 0700, as a session dir is.
+// sockDir is a fresh directory of ours at mode 0700, as a session dir is,
+// short enough for the sockets.
 func sockDir(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testtmp.Short(t)
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

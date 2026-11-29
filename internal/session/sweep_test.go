@@ -16,6 +16,7 @@ import (
 
 	"github.com/Mavergreen/brig/internal/paths"
 	"github.com/Mavergreen/brig/internal/pidfile"
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
 // startOwn starts a process this test owns, in a process group of its
@@ -61,7 +62,7 @@ func staleDir(t *testing.T, d paths.Dirs, id string, qemuPID int) string {
 // its command line names that very pidfile, as QEMU's does; a PID now
 // held by anything else is never signalled.
 func TestSweepKillsOnlyItsOwnQEMU(t *testing.T) {
-	d := paths.Dirs{State: shortTemp(t)}
+	d := paths.Dirs{State: testtmp.Short(t)}
 	ours := paths.Session(d, "20200101-000000-111111")
 	pidfile := filepath.Join(ours, "qemu.pid")
 	// $0 and $1 put "-pidfile <path>" in sh's command line, as QEMU's.
@@ -98,7 +99,7 @@ func TestSweepKillsOnlyItsOwnQEMU(t *testing.T) {
 // A dead brig's --clone work is never swept: the clone is marked kept
 // from the moment it is made, and the sweep says where it is.
 func TestSweepKeepsADeadBrigsClone(t *testing.T) {
-	d := paths.Dirs{State: shortTemp(t)}
+	d := paths.Dirs{State: testtmp.Short(t)}
 	dir := staleDir(t, d, "20200101-000000-333333", deadPID(t))
 	os.MkdirAll(filepath.Join(dir, "clone"), 0o700)
 	os.WriteFile(filepath.Join(dir, "clone", "work.txt"), []byte("hours of it"), 0o600)
@@ -116,7 +117,7 @@ func TestSweepKeepsADeadBrigsClone(t *testing.T) {
 // A brig.pid whose PID is alive but now another process's (its start
 // time differs) is a dead brig's.
 func TestSweepSeesAReusedBrigPID(t *testing.T) {
-	d := paths.Dirs{State: shortTemp(t)}
+	d := paths.Dirs{State: testtmp.Short(t)}
 	dir := staleDir(t, d, "20200101-000000-444444", deadPID(t))
 	os.WriteFile(filepath.Join(dir, brigPIDFile), []byte(fmt.Sprintf("%d 1\n", os.Getpid())), 0o600)
 	sweep(d, func(string, ...any) {})
@@ -129,7 +130,7 @@ func TestSweepSeesAReusedBrigPID(t *testing.T) {
 // dead setup's QEMU is killed when its command line names that dir's
 // pidfile, and the dir goes; a live setup's is left alone.
 func TestSweepSetupDirs(t *testing.T) {
-	d := paths.Dirs{State: shortTemp(t)}
+	d := paths.Dirs{State: testtmp.Short(t)}
 	dead := filepath.Join(d.State, "setup-1234")
 	live := filepath.Join(d.State, "setup-5678")
 	for _, dir := range []string{dead, live} {
@@ -164,7 +165,7 @@ func TestSweepSetupDirs(t *testing.T) {
 // group, once the recorded PID is still the packer that started then and
 // leads its group; a PID that is now anything else is left alone.
 func TestSweepKillsADeadSetupsPacker(t *testing.T) {
-	d := paths.Dirs{State: shortTemp(t)}
+	d := paths.Dirs{State: testtmp.Short(t)}
 	bin := t.TempDir()
 	fake := filepath.Join(bin, "packer")
 	if err := os.Symlink("/bin/sh", fake); err != nil {
