@@ -73,3 +73,21 @@ func TestReadOnlyPolicy(t *testing.T) {
 		}
 	}
 }
+
+// A listed directory is read-only with all it holds.
+func TestReadOnlyPolicyCoversADirectorysTree(t *testing.T) {
+	r := ReadOnly([]string{"hooks", "plugins/cache"})
+	for _, p := range []string{"hooks", "hooks/x.sh", "hooks/a/b", "plugins/cache/m/x.js"} {
+		if !r.Denies(p) || !r.DeniesRemove(p) {
+			t.Errorf("ReadOnly must deny changing %q", p)
+		}
+	}
+	for _, p := range []string{"hooksx", "plugins/other", "projects/p/s.jsonl"} {
+		if r.Denies(p) {
+			t.Errorf("ReadOnly denies %q, which is not in a listed path", p)
+		}
+	}
+	if r.Denies("plugins") || !r.DeniesRemove("plugins") {
+		t.Error("an ancestor of a listed path is writable but not removable")
+	}
+}

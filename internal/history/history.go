@@ -1,8 +1,8 @@
-// Package history copies one session from brig's own per-agent history
-// (<State>/history/<agent>/, which the guest writes) into the user's real
-// host history, on request.
+// Package history copies one session from brig's own history of an agent
+// for a folder (<State>/history/<agent>/<folder key>/, which the guest
+// writes) into the user's real host history, on request.
 //
-// The history is untrusted input (R37): the session id is validated, the
+// The history is untrusted input: the session id is validated, the
 // source is opened without following a symlink and must be a regular file
 // of bounded size, and the target is written to a temp file and linked into
 // place without overwriting. Anything odd is refused in one line.
@@ -21,10 +21,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/Mavergreen/brig/internal/image"
@@ -34,15 +36,15 @@ import (
 // MaxSession bounds a session file brig copies.
 const MaxSession = 256 << 20
 
-// guestUser is the guest user's name (R31); tests replace it.
+// guestUser is the guest user's name; tests replace it.
 var guestUser = func() string { return image.HostGuestUser(user.Current, io.Discard) }
 
 // nameRE bounds a whole pi or codex file name the guest chose: nothing in it
 // can be a separator or a terminal escape.
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,255}$`)
 
-// maxEncoded is where Claude Code starts shortening (and hashing) project
-// dir names. Its hash is not known here, so longer names are refused.
+// maxEncoded is where Claude Code starts shortening project dir names:
+// past it, a name is its first maxEncoded characters, "-" and a hash.
 const maxEncoded = 200
 
 // maxLine bounds one JSONL line.
@@ -71,6 +73,31 @@ func ClaudeEncode(p string) string {
 	return b.String()
 }
 
+// ClaudeProject names a folder's project dir as Claude Code does: its
+// ClaudeEncode, or past maxEncoded characters the first maxEncoded of them,
+// "-" and claudeHash of the folder.
+func ClaudeProject(p string) string {
+	n := ClaudeEncode(p)
+	if len(n) <= maxEncoded {
+		return n
+	}
+	return n[:maxEncoded] + "-" + claudeHash(p)
+}
+
+// claudeHash is Claude Code's short string hash: Java's String.hashCode
+// over the UTF-16 units, its absolute value in base 36.
+func claudeHash(p string) string {
+	var h int32
+	for _, u := range utf16.Encode([]rune(p)) {
+		h = h*31 + int32(u)
+	}
+	a := int64(h)
+	if a < 0 {
+		a = -a
+	}
+	return strconv.FormatInt(a, 36)
+}
+
 // piEncode names a folder as pi names its session dir: the path without
 // its leading separator, separators and colons as "-", wrapped in "--".
 func piEncode(p string) string {
@@ -84,7 +111,7 @@ func piEncode(p string) string {
 // location is one session file: where it is, relative to the history dir
 // and to the host's agent home.
 type location struct {
-	histRoot string // <State>/history/<agent>
+	histRoot string // <State>/history/<agent>/<folder key>
 	rel      string // source path under histRoot
 	hostRel  string // target path under hostRoot
 	hostRoot string // ~/.claude, ~/.codex, ~/.pi/agent
@@ -133,18 +160,18 @@ func sessions(d paths.Dirs, agent, id, hostFolder string) ([]location, error) {
 	if err != nil {
 		return nil, err
 	}
-	root := filepath.Join(d.State, "history", agent)
+	root, err := Dir(d.State, agent, hostFolder)
+	if err != nil {
+		return nil, err
+	}
 	var out []location
 	add := func(rel, hostRel string) {
 		out = append(out, location{histRoot: root, rel: rel, hostRel: hostRel, hostRoot: hr})
 	}
 	switch agent {
 	case "claude":
-		if len(ClaudeEncode(work)) > maxEncoded || len(ClaudeEncode(hostFolder)) > maxEncoded {
-			return nil, fmt.Errorf("history: refusing %s: Claude Code shortens project dir names over %d characters with a hash brig doesn't know, so teleport can't name the right dir", hostFolder, maxEncoded)
-		}
-		src := filepath.Join("projects", ClaudeEncode(work))
-		dst := filepath.Join("projects", ClaudeEncode(hostFolder))
+		src := filepath.Join("projects", ClaudeProject(work))
+		dst := filepath.Join("projects", ClaudeProject(hostFolder))
 		for _, n := range realNames(root, src, false) {
 			if s, ok := strings.CutSuffix(n, ".jsonl"); ok && idRE.MatchString(s) && (id == "" || s == id) {
 				add(filepath.Join(src, n), filepath.Join(dst, n))
@@ -260,7 +287,7 @@ func mkdirAll(dir string) (created []string, err error) {
 	return created, nil
 }
 
-// Teleport copies one session of agent from <State>/history/<agent>/ into
+// Teleport copies one session of agent from the folder's history into
 // the user's real history, as the session of hostFolder, rewriting each
 // "cwd" at or under the guest work path to hostFolder. It never overwrites.
 func Teleport(d paths.Dirs, agent, sessionID, hostFolder string, out io.Writer) error {
@@ -456,7 +483,10 @@ func codexCwd(l location) (string, error) {
 			return m.Payload.Cwd, nil
 		}
 	}
-	return "", errors.New("no session_meta cwd")
+	if errors.Is(sc.Err(), bufio.ErrTooLong) {
+		return "", errors.New("a line before its session_meta cwd is longer than the 1 MiB brig reads")
+	}
+	return "", errors.New("no session_meta cwd in its first 50 lines")
 }
 
 func rewriteCwd(v any, guest, host string) (bool, error) {

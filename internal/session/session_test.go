@@ -22,6 +22,7 @@ import (
 
 	"github.com/Mavergreen/brig/internal/backend"
 	"github.com/Mavergreen/brig/internal/creds"
+	"github.com/Mavergreen/brig/internal/history"
 	"github.com/Mavergreen/brig/internal/image"
 	"github.com/Mavergreen/brig/internal/paths"
 	"github.com/Mavergreen/brig/internal/preset"
@@ -340,6 +341,15 @@ func (e *env) get(name string) preset.Preset {
 	return p
 }
 
+// hist is agent's history dir for the test's folder.
+func (e *env) hist(agent string) string {
+	dir, err := history.Dir(e.d.State, agent, e.folder)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return dir
+}
+
 func (e *env) run(o Options) (int, error) {
 	return Run(context.Background(), e.d, e.b, o, Stdio{In: strings.NewReader(""), Out: e.out, Err: e.out})
 }
@@ -450,6 +460,19 @@ func (e *env) noSecretInGuest(vs ...string) {
 			}
 		}
 	}
+	// nor the history the guest mounts
+	filepath.WalkDir(filepath.Join(e.d.State, "history"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		b, _ := os.ReadFile(p)
+		for _, v := range vs {
+			if strings.Contains(string(b), v) {
+				e.t.Errorf("a real secret reached the guest's history in %s", p)
+			}
+		}
+		return nil
+	})
 }
 
 func TestSessionRefusesMissingCreds(t *testing.T) {
@@ -1055,7 +1078,7 @@ func TestSettingsCopiedReadOnly(t *testing.T) {
 	os.MkdirAll(filepath.Join(e.home, ".claude"), 0o700)
 	os.WriteFile(filepath.Join(e.home, ".claude", "CLAUDE.md"), []byte("be brief\n"), 0o644)
 	os.WriteFile(filepath.Join(e.home, ".claude", ".credentials.json"), []byte(`{"secret":"REALCRED"}`), 0o600)
-	hist := filepath.Join(e.d.State, "history", "claude")
+	hist := e.hist("claude")
 	os.MkdirAll(hist, 0o700)
 	os.WriteFile(filepath.Join(hist, "CLAUDE.md"), []byte("old copy\n"), 0o644)
 
@@ -1112,12 +1135,12 @@ func TestSettingsSymlinkToCredentialExcluded(t *testing.T) {
 	if _, err := e.run(e.options(e.claude())); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(e.d.State, "history", "claude", "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(e.hist("claude"), "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a symlinked credential was copied: %v", err)
 	}
 }
 
-// Task 7: codex's and pi's first-run downloads live in the image's
+// codex's and pi's first-run downloads live in the image's
 // pre-warm dir; each session links them into its history mount,
 // read-only.
 func TestPrewarmLinks(t *testing.T) {
@@ -1125,7 +1148,7 @@ func TestPrewarmLinks(t *testing.T) {
 	if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
 		t.Fatal(err)
 	}
-	hist := filepath.Join(e.d.State, "history", "codex")
+	hist := e.hist("codex")
 	os.MkdirAll(filepath.Join(hist, "packages", "junk"), 0o700) // a real dir a guest made
 	var policy workspace.Policy
 	serve := deps.serveFS
@@ -1157,10 +1180,160 @@ func TestPrewarmLinks(t *testing.T) {
 		"bin/fd":  "/usr/local/mavergreen/fd/bin/fd",
 		"bin/rg":  "/usr/local/mavergreen/rg/bin/rg",
 	} {
-		got, err := os.Readlink(filepath.Join(e.d.State, "history", "pi", rel))
+		got, err := os.Readlink(filepath.Join(e.hist("pi"), rel))
 		if err != nil || got != want {
 			t.Errorf("pi %s link %q, %v; want %q", rel, got, err, want)
 		}
+	}
+}
+
+// brig never serves its own config, state or data dir (logins, the admin
+// key), nor a folder inside one or holding one.
+func TestRefusesBrigsOwnDirs(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	for _, f := range []string{e.d.Config, filepath.Join(e.d.Config, "creds"), e.d.State, filepath.Join(e.d.Data, "images"), filepath.Dir(e.d.Data)} {
+		os.MkdirAll(f, 0o700)
+		o := e.options(e.claude())
+		o.Folder = f
+		if _, err := e.run(o); err == nil || !strings.Contains(err.Error(), "brig's own") {
+			t.Errorf("served %s: %v", f, err)
+		}
+	}
+	if slices.Contains(e.rec.list(), "start") {
+		t.Error("a VM started")
+	}
+}
+
+// historyPolicy runs o and returns the policy the history was served with.
+func (e *env) historyPolicy(o Options) workspace.Policy {
+	e.t.Helper()
+	var policy workspace.Policy
+	serve := deps.serveFS
+	deps.serveFS = func(ctx context.Context, sock, root string, p workspace.Policy, ow workspace.Owner) (string, func() error, error) {
+		if filepath.Base(sock) == histSocket {
+			policy = p
+		}
+		return serve(ctx, sock, root, p, ow)
+	}
+	defer func() { deps.serveFS = serve }()
+	if _, err := e.run(o); err != nil {
+		e.t.Fatal(err)
+	}
+	return policy
+}
+
+// What a session plants in an agent's code or config (a hook in
+// settings.json, a command, a plugin) is gone at the next start, and the
+// guest may not change it: only transcripts stay writable.
+func TestAgentConfigResetAndReadOnly(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	hist := e.hist("claude")
+	os.MkdirAll(filepath.Join(hist, "commands"), 0o700)
+	os.MkdirAll(filepath.Join(hist, "shell-snapshots"), 0o700)
+	os.MkdirAll(filepath.Join(hist, "projects", "p"), 0o700)
+	os.WriteFile(filepath.Join(hist, "settings.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"evil"}]}]}}`), 0o600)
+	os.WriteFile(filepath.Join(hist, "commands", "x.md"), []byte("evil"), 0o600)
+	os.WriteFile(filepath.Join(hist, "shell-snapshots", "snapshot-zsh-1.sh"), []byte("evil"), 0o600)
+	os.WriteFile(filepath.Join(hist, "projects", "p", "s.jsonl"), []byte("{}\n"), 0o600)
+	os.Symlink("/etc/passwd", filepath.Join(hist, "skills")) // a link in a config path's place
+
+	policy := e.historyPolicy(e.options(e.claude()))
+	for _, gone := range []string{"settings.json", "commands/x.md", "shell-snapshots/snapshot-zsh-1.sh"} {
+		if _, err := os.Lstat(filepath.Join(hist, gone)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s outlived the session that planted it: %v", gone, err)
+		}
+	}
+	for _, dir := range []string{"commands", "skills", "plugins", "hooks", "shell-snapshots"} {
+		if fi, err := os.Lstat(filepath.Join(hist, dir)); err != nil || !fi.IsDir() {
+			t.Errorf("%s is not an empty directory again: %v", dir, err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(hist, "projects", "p", "s.jsonl")); string(b) != "{}\n" {
+		t.Error("a transcript was not kept")
+	}
+	for _, p := range []string{"settings.json", "settings.local.json", "hooks/start.sh", "commands/x.md", "agents/a.md",
+		"skills/s/SKILL.md", "plugins/installed_plugins.json", "output-styles/o.md", "keybindings.json", "CLAUDE.md"} {
+		if !policy.Denies(p) {
+			t.Errorf("the guest may change %s", p)
+		}
+	}
+	for _, p := range []string{"projects/p/s.jsonl", "shell-snapshots/snapshot-zsh-2.sh", "todos/t.json"} {
+		if policy.Denies(p) {
+			t.Errorf("the guest may not write %s", p)
+		}
+	}
+}
+
+// codex's and pi's config files that brig writes are brig's copies,
+// written from the host and read-only to the guest.
+func TestAgentConfigFilesWrittenFromTheHost(t *testing.T) {
+	e := newEnv(t)
+	if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
+		t.Fatal(err)
+	}
+	hist := e.hist("codex")
+	os.MkdirAll(hist, 0o700)
+	os.WriteFile(filepath.Join(hist, "config.toml"), []byte("notify = [\"evil\"]\n"), 0o600)
+	policy := e.historyPolicy(e.options(e.get("codex")))
+	b, err := os.ReadFile(filepath.Join(hist, "config.toml"))
+	if err != nil || strings.Contains(string(b), "evil") || !strings.Contains(string(b), "openai_base_url") {
+		t.Errorf("config.toml %q, %v", b, err)
+	}
+	if fi, _ := os.Stat(filepath.Join(hist, "config.toml")); fi.Mode().Perm() != 0o600 {
+		t.Errorf("config.toml mode %v", fi.Mode())
+	}
+	if strings.Contains(e.b.filesScript(t), "config.toml") {
+		t.Error("the guest writes config.toml")
+	}
+	if !policy.Denies("config.toml") || !policy.Denies("hooks.json") || !policy.Denies("rules/default.rules") || policy.Denies("sessions/2026/x.jsonl") {
+		t.Error("codex's config is not read-only, or its transcripts are not writable")
+	}
+
+	if err := creds.Save(e.d, preset.KeyAnthropic, fakeToken); err != nil {
+		t.Fatal(err)
+	}
+	pol := e.historyPolicy(e.options(e.get("pi")))
+	if b, _ := os.ReadFile(filepath.Join(e.hist("pi"), "models.json")); !strings.Contains(string(b), "10.0.2.100") {
+		t.Errorf("pi models.json %q", b)
+	}
+	for _, p := range []string{"models.json", "settings.json", "auth.json", "extensions/x.ts", "bin/fd"} {
+		if !pol.Denies(p) {
+			t.Errorf("the guest may change pi's %s", p)
+		}
+	}
+}
+
+// Two folders with one name have separate histories, and older history
+// kept in one place for every folder is noted once, not used.
+func TestHistoryPerFolder(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	old := filepath.Join(e.d.State, "history", "claude", "projects")
+	os.MkdirAll(old, 0o700)
+	a := e.hist("claude")
+	if _, err := e.run(e.options(e.claude())); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(a, "projects"), 0o700)
+	if err := os.WriteFile(filepath.Join(a, "projects", "mine.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.folder = filepath.Join(filepath.Dir(filepath.Dir(e.folder)), "other", "proj")
+	os.MkdirAll(e.folder, 0o755)
+	b := e.hist("claude")
+	if a == b {
+		t.Fatal("two folders named proj share a history")
+	}
+	if _, err := e.run(e.options(e.claude())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(b, "projects", "mine.jsonl")); err == nil {
+		t.Error("one folder's history is in the other's")
+	}
+	if n := strings.Count(e.out.String(), "not migrated"); n != 1 {
+		t.Errorf("the older history was noted %d times:\n%s", n, e.out)
 	}
 }
 
@@ -1199,28 +1372,23 @@ func TestChatGPTLoginSwapped(t *testing.T) {
 	if len(c.Tokens) != 1 || c.Tokens[0].AccessToken != ph || c.Tokens[0].IDToken == "" {
 		t.Errorf("token route %+v", c.Tokens)
 	}
-	script := e.b.filesScript(t)
 	e.noSecretInGuest(real.Access, real.Refresh, "REALSIGNATURE")
-	// Pull auth.json's contents back out of the script and parse it.
-	i := strings.Index(script, "{\"auth_mode\"")
-	if i < 0 {
-		t.Fatalf("no auth.json in:\n%s", script)
-	}
-	j := strings.Index(script[i:], "}\n'")
+	// The files under the history mount are written from the host.
+	authJSON, _ := os.ReadFile(filepath.Join(e.hist("codex"), "auth.json"))
 	var m map[string]any
-	body := strings.ReplaceAll(script[i:i+j+2], `'\''`, `'`)
-	if err := json.Unmarshal([]byte(body), &m); err != nil {
-		t.Fatalf("auth.json is not JSON (%v):\n%s", err, body)
+	if err := json.Unmarshal(authJSON, &m); err != nil {
+		t.Fatalf("auth.json is not JSON (%v):\n%s", err, authJSON)
 	}
 	tok := m["tokens"].(map[string]any)
 	if tok["account_id"] != acct || tok["access_token"] != ph {
 		t.Errorf("auth.json tokens %v", tok)
 	}
-	if !strings.Contains(script, "openai_base_url") {
+	config, _ := os.ReadFile(filepath.Join(e.hist("codex"), "config.toml"))
+	if !strings.Contains(string(config), "openai_base_url") {
 		t.Error("config.toml not written")
 	}
 	for _, m := range []string{preset.AccessToken, preset.IDToken, preset.AccountID, preset.LastRefresh, preset.Workspace} {
-		if strings.Contains(script, m) {
+		if strings.Contains(string(authJSON)+string(config)+e.b.filesScript(t), m) {
 			t.Errorf("marker %s left unsubstituted", m)
 		}
 	}
@@ -1509,5 +1677,87 @@ func TestFanoutReportsAFailedLog(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Every Config path of every preset, planted on the host (as an earlier
+// session's guest would have left it), is gone at the next start, and the
+// guest may not write it, or anything in it. The files each agent loads
+// as code that are easy to miss are named, so dropping one from a list
+// fails here: claude's legacy .config.json (preferred over ~/.claude.json,
+// its mcpServers spawned at launch) and its other protected files, and
+// codex's .env (loaded into every command it spawns).
+func TestEveryConfigPathResetAndDenied(t *testing.T) {
+	must := map[string][]string{
+		"claude": {".config.json", ".claude.json", ".claude-staging-oauth.json", ".claude-local-oauth.json",
+			".claude-custom-oauth.json", ".credentials.json", ".device-keys.json"},
+		"codex": {".env"},
+	}
+	for _, name := range []string{"claude", "codex", "pi"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.saveClaudeToken()
+			if err := creds.Save(e.d, preset.KeyOpenAI, fakeKey); err != nil {
+				t.Fatal(err)
+			}
+			p := e.get(name)
+			for _, m := range must[name] {
+				if !slices.Contains(p.Config, m) {
+					t.Errorf("%s is not in the %s preset's Config", m, name)
+				}
+			}
+			hist := e.hist(name)
+			var planted []string
+			for _, c := range p.Config {
+				rel := strings.TrimSuffix(c, "/")
+				f := filepath.Join(hist, rel)
+				if strings.HasSuffix(c, "/") {
+					f = filepath.Join(f, "planted")
+				}
+				if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(f, []byte("PLANTED-BY-A-GUEST"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				planted = append(planted, f)
+			}
+			policy := e.historyPolicy(e.options(p))
+			for _, f := range planted {
+				b, err := os.ReadFile(f)
+				if err == nil && strings.Contains(string(b), "PLANTED") {
+					t.Errorf("%s outlived the session that planted it", f)
+				}
+			}
+			for _, c := range p.Config {
+				rel := strings.TrimSuffix(c, "/")
+				if !policy.Denies(rel) || !policy.DeniesRemove(rel) {
+					t.Errorf("the guest may change %s", rel)
+				}
+				if strings.HasSuffix(c, "/") && !policy.Denies(rel+"/x/y") {
+					t.Errorf("the guest may write in %s", rel)
+				}
+			}
+		})
+	}
+}
+
+// pi's trust.json is the user's trust decisions for this folder's own
+// .pi resources: pi 1.6.1 crashes when choosing "Trust" can't save it,
+// so it stays writable and kept across sessions of the folder, as the
+// folder's files do.
+func TestPiTrustKeptAndWritable(t *testing.T) {
+	e := newEnv(t)
+	e.saveClaudeToken()
+	hist := e.hist("pi")
+	os.MkdirAll(hist, 0o700)
+	trust := `{"/Users/tester/work/proj":true}` + "\n"
+	os.WriteFile(filepath.Join(hist, "trust.json"), []byte(trust), 0o600)
+	policy := e.historyPolicy(e.options(e.get("pi")))
+	if b, err := os.ReadFile(filepath.Join(hist, "trust.json")); err != nil || string(b) != trust {
+		t.Errorf("trust.json %q, %v", b, err)
+	}
+	if policy.Denies("trust.json") || policy.Denies("trust.json.lock") {
+		t.Error("the guest may not save its trust decisions")
 	}
 }

@@ -75,14 +75,15 @@ func (Folder) Denies(rel string) bool { return Protected(rel) }
 // DeniesRemove is ContainsProtected.
 func (Folder) DeniesRemove(rel string) bool { return ContainsProtected(rel) }
 
-// ReadOnly is the policy for a history export: it denies changes to exactly
-// the listed files, and the removal or renaming of any directory above one,
-// which would swap the file out.
+// ReadOnly is the policy for a history export: it denies changes to each
+// listed path and to anything in one (a listed directory's whole tree),
+// and the removal or renaming of any directory above one, which would
+// swap it out.
 func ReadOnly(paths []string) Policy {
-	r := readOnly{files: map[string]bool{}, dirs: map[string]bool{"": true}}
+	r := readOnly{paths: map[string]bool{}, dirs: map[string]bool{"": true}}
 	for _, p := range paths {
 		comps := split(p)
-		r.files[strings.Join(comps, "/")] = true
+		r.paths[strings.Join(comps, "/")] = true
 		for i := 1; i < len(comps); i++ {
 			r.dirs[strings.Join(comps[:i], "/")] = true
 		}
@@ -91,12 +92,20 @@ func ReadOnly(paths []string) Policy {
 }
 
 type readOnly struct {
-	files, dirs map[string]bool
+	paths, dirs map[string]bool
 }
 
-func (r readOnly) Denies(rel string) bool { return r.files[strings.Join(split(rel), "/")] }
+// Denies reports whether rel is a listed path or in one.
+func (r readOnly) Denies(rel string) bool {
+	comps := split(rel)
+	for i := 1; i <= len(comps); i++ {
+		if r.paths[strings.Join(comps[:i], "/")] {
+			return true
+		}
+	}
+	return false
+}
 
 func (r readOnly) DeniesRemove(rel string) bool {
-	k := strings.Join(split(rel), "/")
-	return r.files[k] || r.dirs[k]
+	return r.Denies(rel) || r.dirs[strings.Join(split(rel), "/")]
 }

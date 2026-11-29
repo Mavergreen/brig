@@ -28,6 +28,7 @@ import (
 	"github.com/Mavergreen/brig/internal/backend"
 	"github.com/Mavergreen/brig/internal/clone"
 	"github.com/Mavergreen/brig/internal/creds"
+	"github.com/Mavergreen/brig/internal/history"
 	"github.com/Mavergreen/brig/internal/hostcheck"
 	"github.com/Mavergreen/brig/internal/image"
 	"github.com/Mavergreen/brig/internal/paths"
@@ -238,6 +239,9 @@ func (s *session) run(ctx context.Context) (int, error) {
 		return 1, fmt.Errorf("brig mounts a folder, not %s", folder)
 	}
 	s.work = ghome + "/work/" + base
+	if err := refuseBrigDirs(s.d, folder); err != nil {
+		return 1, err
+	}
 
 	// 1. the host; 2. the image; 3. the login.
 	if err := deps.hostCheck(); err != nil {
@@ -313,10 +317,12 @@ func (s *session) run(ctx context.Context) (int, error) {
 	s.push(func() { s.report("stopping the workspace server", stopWS()) })
 	fwd := []backend.Forward{{GuestIP: workspaceIP, GuestPort: nfsPort, HostAddr: wsSock}}
 
-	// 6. the history, with the preset's Settings and the pre-warm links
-	// read-only.
+	// 6. the folder's history, with the preset's Config, its Settings
+	// and the pre-warm links read-only.
+	var hist string
 	if agent {
-		hist, ro, err := prepareHistory(s.d, s.p, o.Home, o.User, s.id, s.say)
+		var ro []string
+		hist, ro, err = prepareHistory(s.d, s.p, folder, o.Home, o.User, s.io.Err, s.say)
 		if err != nil {
 			return 1, err
 		}
@@ -356,7 +362,11 @@ func (s *session) run(ctx context.Context) (int, error) {
 			maps.Copy(env, l.v.Env)
 			files = append(files, l.v.Files...)
 		}
-		if files, err = substitute(files, markers); err != nil {
+		files, err = substitute(files, markers)
+		if err == nil && agent {
+			files, err = writeHistoryFiles(hist, s.p.GuestHome, files)
+		}
+		if err != nil {
 			logf.Close()
 			if release != nil {
 				release(context.Background())
@@ -469,6 +479,31 @@ func (s *session) run(ctx context.Context) (int, error) {
 		return 255, err
 	}
 	return code, err
+}
+
+// refuseBrigDirs refuses a folder that is, is in, or holds one of brig's
+// own dirs: its logins, its state (sessions, history) and its data (the
+// images and the admin key) must never reach a guest.
+func refuseBrigDirs(d paths.Dirs, folder string) error {
+	real, err := history.Resolve(folder)
+	if err != nil {
+		return err
+	}
+	for _, dir := range []string{d.Config, d.State, d.Data} {
+		b, err := history.Resolve(dir)
+		if err != nil {
+			return err
+		}
+		if within(real, b) || within(b, real) {
+			return fmt.Errorf("brig won't mount %s: it is or holds brig's own %s, which no guest may see; run brig in a project folder", folder, dir)
+		}
+	}
+	return nil
+}
+
+// within says whether p is dir or under it.
+func within(p, dir string) bool {
+	return p == dir || dir == "/" || strings.HasPrefix(p, dir+"/")
 }
 
 // saved is the image's saved boot state for a session to resume, or nil

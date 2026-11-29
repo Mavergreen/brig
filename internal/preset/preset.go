@@ -117,6 +117,18 @@ type Preset struct {
 	GuestHome string
 	// Settings are host paths under ~ copied read-only at start.
 	Settings []string
+	// Config are the paths under GuestHome the agent loads as code or as
+	// configuration that can run code or change what it trusts: hooks,
+	// commands, skills, plugins, extensions, MCP servers. They are brig's:
+	// reset at every start to what brig writes there (the Files under
+	// GuestHome, or nothing) and read-only to the guest, so nothing a
+	// session plants in them outlives it. A trailing "/" is a directory,
+	// made empty.
+	Config []string
+	// Scratch are paths under GuestHome the agent writes itself and runs
+	// later (shell snapshots it sources): emptied at every start, and
+	// writable.
+	Scratch []string
 }
 
 // Variant returns the variant for provider and kind.
@@ -173,6 +185,30 @@ func claudeJSON(home, approvedKey string) File {
 		"\"projects\":{\"" + Workspace + "\":{\"hasTrustDialogAccepted\":true}}" + extra + "}\n"}
 }
 
+// claudeConfig is what Claude Code loads from ~/.claude as code or as
+// configuration, taken from its 2.1.332 binary: the paths its own sandbox
+// denies writes to under the config home, and every other path it joins
+// there to read settings, hooks, plugins or prompts it acts on, and the
+// files its own protected list names: the legacy global config
+// .config.json, which it prefers over ~/.claude.json when both are
+// non-empty (its mcpServers start at launch), the .claude*.json global
+// configs it reads there under CLAUDE_CONFIG_DIR, and the
+// .credentials.json and .device-keys.json logins, which no guest should
+// leave for a later session. Claude Code writes some of them itself
+// (installing a plugin, a theme): in a session that fails, and the
+// session goes on.
+var claudeConfig = []string{
+	".config.json", ".claude.json", ".claude-staging-oauth.json", ".claude-local-oauth.json", ".claude-custom-oauth.json",
+	".credentials.json", ".device-keys.json",
+	"settings.json", "settings.local.json", "keybindings.json",
+	"remote-settings.json", "remote-settings.json.signature.json", "remote-settings.json.signature-iat.json",
+	"policy-limits.json", "policy-limits.json.signature.json", "policy-limits.json.signature-iat.json",
+	"scheduled_tasks.json", "launch.json", "daemon.json", "loop.md",
+	"hooks/", "commands/", "agents/", "skills/", "plugins/", "cowork_plugins/", "mods/",
+	"output-styles/", "workflows/", "routines/", "rules/", "themes/",
+	"state/", "seed-admin/", "local/", "chrome/", "ccr/",
+}
+
 func claude(home string) Preset {
 	const (
 		tok = "sk-ant-oat01-brig-placeholder-claude"
@@ -203,7 +239,21 @@ func claude(home string) Preset {
 		},
 		GuestHome: home + "/.claude",
 		Settings:  []string{".claude/CLAUDE.md"},
+		Config:    claudeConfig,
+		Scratch:   []string{"shell-snapshots/", "session-env/", "backups/"},
 	}
+}
+
+// codexConfig is what codex loads from ~/.codex as code or as
+// configuration, taken from its 0.165 binary and its documentation:
+// config.toml (MCP servers, notify, profiles), the legacy managed config,
+// hooks, execpolicy rules, custom prompts, skills, plugins, agent roles,
+// themes, the instructions file that overrides AGENTS.md, and .env, which
+// codex loads into its own environment and so into every command it
+// runs.
+var codexConfig = []string{
+	".env", "config.toml", "managed_config.toml", "requirements.toml", "hooks.json", "AGENTS.override.md",
+	"hooks/", "rules/", "prompts/", "skills/", "plugins/", "agents/", "themes/",
 }
 
 func codex(home string) Preset {
@@ -246,7 +296,27 @@ func codex(home string) Preset {
 		},
 		GuestHome: home + "/.codex",
 		Settings:  []string{".codex/AGENTS.md"},
+		Config:    codexConfig,
+		Scratch:   []string{"shell_snapshots/", ".tmp/"},
 	}
+}
+
+// piConfig is what pi loads from ~/.pi/agent as code or as
+// configuration, taken from pi 1.6.1's sources (config.js,
+// resource-loader.js, package-manager.js, resolve-config-value.js):
+// settings, models and auth.json (a value starting "!" runs a command),
+// MCP servers, keybindings, the system prompt files,
+// global context files, and the extensions, skills, prompts, themes,
+// tools and installed packages (npm, git) it loads. bin holds the fd and
+// rg links brig makes.
+//
+// trust.json is not on the list: it holds the user's trust in this
+// folder's own .pi resources, which the guest can already write, and pi
+// 1.6.1 crashes when choosing "Trust" can't save it.
+var piConfig = []string{
+	"settings.json", "models.json", "auth.json", "mcp.json", "keybindings.json",
+	"SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD",
+	"extensions/", "skills/", "prompts/", "themes/", "tools/", "bin/", "npm/", "git/",
 }
 
 // pi runs the provider the stored login names: Anthropic (a Claude
@@ -302,5 +372,6 @@ func pi(home string) Preset {
 		},
 		GuestHome: home + "/.pi/agent",
 		Settings:  []string{".pi/agent/AGENTS.md"},
+		Config:    piConfig,
 	}
 }

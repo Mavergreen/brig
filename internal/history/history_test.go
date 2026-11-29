@@ -34,8 +34,10 @@ func env(t *testing.T) (d paths.Dirs, home, folder string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// the guest work path is /Users/tester/work/<basename>: the fixtures say proj
+	folder = filepath.Join(root, "src", "proj")
 	for _, a := range Agents {
-		dst := filepath.Join(d.State, "history", a)
+		dst := hd(t, d, a, folder)
 		if err := os.MkdirAll(dst, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -43,9 +45,17 @@ func env(t *testing.T) (d paths.Dirs, home, folder string) {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
-	// the guest work path is /Users/tester/work/<basename>: the fixtures say proj
-	folder = filepath.Join(root, "src", "proj")
 	return
+}
+
+// hd is agent's history dir for folder.
+func hd(t *testing.T, d paths.Dirs, agent, folder string) string {
+	t.Helper()
+	dir, err := Dir(d.State, agent, folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func read(t *testing.T, p string) string {
@@ -86,7 +96,7 @@ func TestTeleportRewritesCwd(t *testing.T) {
 	if !strings.Contains(got, "ok, "+guest+" is cwd") {
 		t.Fatal("only cwd keys are rewritten:", got)
 	}
-	if !strings.Contains(out.String(), dst) || !strings.Contains(out.String(), "claude/projects/-Users-tester-work-proj") {
+	if !strings.Contains(out.String(), dst) || !strings.Contains(out.String(), "projects/-Users-tester-work-proj") {
 		t.Fatal(out.String())
 	}
 	fi, _ := os.Stat(dst)
@@ -187,7 +197,7 @@ func TestRefusesTraversalIDs(t *testing.T) {
 
 func TestRefusesSymlinkedSource(t *testing.T) {
 	d, home, folder := env(t)
-	proj := filepath.Join(d.State, "history", "claude", "projects", "-Users-tester-work-proj")
+	proj := filepath.Join(hd(t, d, "claude", folder), "projects", "-Users-tester-work-proj")
 	secret := filepath.Join(t.TempDir(), "secret.jsonl")
 	os.WriteFile(secret, []byte(`{"cwd":"/x"}`+"\n"), 0o600)
 	os.Symlink(secret, filepath.Join(proj, "linked.jsonl"))
@@ -211,7 +221,7 @@ func TestRefusesSymlinkedSource(t *testing.T) {
 
 func TestRefusesNonRegular(t *testing.T) {
 	d, _, folder := env(t)
-	proj := filepath.Join(d.State, "history", "claude", "projects", "-Users-tester-work-proj")
+	proj := filepath.Join(hd(t, d, "claude", folder), "projects", "-Users-tester-work-proj")
 	if err := syscall.Mkfifo(filepath.Join(proj, "fifo.jsonl"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +238,7 @@ func TestRefusesNonRegular(t *testing.T) {
 
 func TestRefusesOversize(t *testing.T) {
 	d, _, folder := env(t)
-	proj := filepath.Join(d.State, "history", "claude", "projects", "-Users-tester-work-proj")
+	proj := filepath.Join(hd(t, d, "claude", folder), "projects", "-Users-tester-work-proj")
 	p := filepath.Join(proj, "big.jsonl")
 	f, _ := os.Create(p)
 	f.Truncate(MaxSession + 1) // sparse
@@ -240,7 +250,7 @@ func TestRefusesOversize(t *testing.T) {
 
 func TestRefusesOddContent(t *testing.T) {
 	d, home, folder := env(t)
-	proj := filepath.Join(d.State, "history", "claude", "projects", "-Users-tester-work-proj")
+	proj := filepath.Join(hd(t, d, "claude", folder), "projects", "-Users-tester-work-proj")
 	os.WriteFile(filepath.Join(proj, "bad.jsonl"), []byte(`{"a":1}`+"\nnot json\n"), 0o600)
 	os.WriteFile(filepath.Join(proj, "up.jsonl"), []byte(`{"cwd":"`+guest+`/../../etc"}`+"\n"), 0o600)
 	for _, id := range []string{"bad", "up"} {
@@ -279,9 +289,9 @@ func TestList(t *testing.T) {
 	}
 }
 
-func codexFixture(t *testing.T, d paths.Dirs, name, cwd string) {
+func codexFixture(t *testing.T, d paths.Dirs, folder, name, cwd string) {
 	t.Helper()
-	dir := filepath.Join(d.State, "history", "codex", "sessions", "2026", "11", "29")
+	dir := filepath.Join(hd(t, d, "codex", folder), "sessions", "2026", "11", "29")
 	os.MkdirAll(dir, 0o700)
 	body := `{"type":"session_meta","payload":{"id":"x","cwd":"` + cwd + `"}}` + "\n"
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
@@ -292,7 +302,7 @@ func codexFixture(t *testing.T, d paths.Dirs, name, cwd string) {
 func TestCodexScopedToFolder(t *testing.T) {
 	d, home, folder := env(t)
 	other := "0192e5cc-1111-7222-8333-444455556666"
-	codexFixture(t, d, "rollout-2026-11-29T10-00-00-"+other+".jsonl", "/Users/tester/work/other")
+	codexFixture(t, d, folder, "rollout-2026-11-29T10-00-00-"+other+".jsonl", "/Users/tester/work/other")
 	var out bytes.Buffer
 	if err := List(d, "codex", folder, &out); err != nil {
 		t.Fatal(err)
@@ -312,15 +322,24 @@ func TestCodexScopedToFolder(t *testing.T) {
 func TestGuestNamesWithEscapesAreNotListedOrCopied(t *testing.T) {
 	d, _, folder := env(t)
 	bad := "rollout-2026-11-29T10-00-00-\x1b[31mevil.jsonl"
-	codexFixture(t, d, bad, guest)
-	pidir := filepath.Join(d.State, "history", "pi", "sessions", "--Users-tester-work-proj--")
+	codexFixture(t, d, folder, bad, guest)
+	pidir := filepath.Join(hd(t, d, "pi", folder), "sessions", "--Users-tester-work-proj--")
 	os.WriteFile(filepath.Join(pidir, "t_\x1b]0;x\x07.jsonl"), []byte("{}\n"), 0o600)
+	// an escape before a well-formed session id: the id alone would pass
+	evil := "0192e5ee-1111-7222-8333-444455556666"
+	os.WriteFile(filepath.Join(pidir, "\x1b]0;owned\x07_"+evil+".jsonl"), []byte(`{"cwd":"`+guest+`"}`+"\n"), 0o600)
 	for _, a := range []string{"codex", "pi"} {
 		var out bytes.Buffer
 		List(d, a, folder, &out)
 		if strings.ContainsRune(out.String(), 0x1b) || strings.ContainsRune(out.String(), 7) {
 			t.Fatalf("%s: %q", a, out.String())
 		}
+		if a == "pi" && (strings.Contains(out.String(), evil) || !strings.Contains(out.String(), pi)) {
+			t.Fatalf("pi lists %q", out.String())
+		}
+	}
+	if err := Teleport(d, "pi", evil, folder, &bytes.Buffer{}); err == nil {
+		t.Fatal("teleported a pi session whose file name carries an escape")
 	}
 }
 
@@ -336,7 +355,7 @@ func TestStaleTmpDoesNotBlock(t *testing.T) {
 
 func TestRefusalLeavesNoDirs(t *testing.T) {
 	d, home, folder := env(t)
-	proj := filepath.Join(d.State, "history", "claude", "projects", "-Users-tester-work-proj")
+	proj := filepath.Join(hd(t, d, "claude", folder), "projects", "-Users-tester-work-proj")
 	os.WriteFile(filepath.Join(proj, "bad.jsonl"), []byte("not json\n"), 0o600)
 	if err := Teleport(d, "claude", "bad", folder, &bytes.Buffer{}); err == nil {
 		t.Fatal("accepted")
@@ -357,7 +376,7 @@ func TestRefusalLeavesNoDirs(t *testing.T) {
 
 func TestRefusesLongLine(t *testing.T) {
 	d, _, folder := env(t)
-	proj := filepath.Join(d.State, "history", "claude", "projects", "-Users-tester-work-proj")
+	proj := filepath.Join(hd(t, d, "claude", folder), "projects", "-Users-tester-work-proj")
 	long := append([]byte(`{"a":"`), bytes.Repeat([]byte("x"), maxLine)...)
 	os.WriteFile(filepath.Join(proj, "long.jsonl"), append(long, []byte("\"}\n")...), 0o600)
 	err := Teleport(d, "claude", "long", folder, &bytes.Buffer{})
@@ -366,14 +385,122 @@ func TestRefusesLongLine(t *testing.T) {
 	}
 }
 
-func TestRefusesLongClaudePath(t *testing.T) {
+// Past 200 characters Claude Code names a project dir by its first 200,
+// "-" and a hash of the path; the vectors are from Claude Code 2.1.332's
+// own function, run under node.
+func TestClaudeProjectLongPath(t *testing.T) {
+	for p, want := range map[string]string{
+		"/short":                              "-short",
+		"/home/u/" + strings.Repeat("a", 220): "-home-u-" + strings.Repeat("a", 192) + "-2w3m11",
+		"/Users/someone/work/" + strings.Repeat("b", 190) + "/é😀x": "-Users-someone-work-" + strings.Repeat("b", 180) + "-vdb980",
+	} {
+		if got := ClaudeProject(p); got != want {
+			t.Errorf("ClaudeProject(%q) = %q, want %q", p, got, want)
+		}
+	}
+}
+
+// A folder whose project dir name is past 200 characters teleports to
+// the dir Claude Code would name.
+func TestTeleportLongClaudePath(t *testing.T) {
 	d, home, _ := env(t)
 	folder := filepath.Join(t.TempDir(), strings.Repeat("d", 220))
-	err := Teleport(d, "claude", claude, folder, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "shortens project dir names") {
+	src := filepath.Join(hd(t, d, "claude", folder), "projects", ClaudeProject("/Users/tester/work/"+strings.Repeat("d", 220)))
+	os.MkdirAll(src, 0o700)
+	os.WriteFile(filepath.Join(src, claude+".jsonl"), []byte(`{"cwd":"/Users/tester/work/`+strings.Repeat("d", 220)+`"}`+"\n"), 0o600)
+	if err := Teleport(d, "claude", claude, folder, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".claude")); err == nil {
-		t.Fatal("created dirs")
+	dst := filepath.Join(home, ".claude", "projects", ClaudeProject(folder), claude+".jsonl")
+	if got := read(t, dst); !strings.Contains(got, folder) {
+		t.Fatal(got)
+	}
+}
+
+// Two folders with one basename have separate histories: neither lists,
+// nor teleports, the other's sessions.
+func TestSameBasenameFoldersSeparate(t *testing.T) {
+	d, _, folder := env(t)
+	other := filepath.Join(filepath.Dir(filepath.Dir(folder)), "elsewhere", "proj")
+	if hd(t, d, "claude", other) == hd(t, d, "claude", folder) {
+		t.Fatal("one history for two folders")
+	}
+	var out bytes.Buffer
+	if err := List(d, "claude", other, &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), claude) {
+		t.Fatalf("the other folder lists this one's session: %s", out.String())
+	}
+	if err := Teleport(d, "claude", claude, other, &bytes.Buffer{}); err == nil {
+		t.Fatal("teleported another folder's session")
+	}
+}
+
+// A folder reached through a symlink has the history of the folder it
+// names.
+func TestHistoryKeyResolvesSymlinks(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	os.Mkdir(real, 0o700)
+	os.Symlink(real, filepath.Join(root, "link"))
+	a, _ := Dir("/s", "claude", real)
+	b, _ := Dir("/s", "claude", filepath.Join(root, "link"))
+	if a != b || filepath.Dir(a) != "/s/history/claude" {
+		t.Fatalf("%s vs %s", a, b)
+	}
+}
+
+// History in the older, shared layout is not migrated, and brig says so
+// once.
+func TestOlderLayoutNotedOnce(t *testing.T) {
+	state := t.TempDir()
+	dir := filepath.Join(state, "history", "claude")
+	os.MkdirAll(filepath.Join(dir, Key("/x")), 0o700)
+	var out bytes.Buffer
+	NoteOlderLayout(state, "claude", &out)
+	if out.Len() != 0 {
+		t.Fatalf("noted with only per-folder history: %s", out.String())
+	}
+	os.MkdirAll(filepath.Join(dir, "projects"), 0o700)
+	NoteOlderLayout(state, "claude", &out)
+	NoteOlderLayout(state, "claude", &out)
+	if n := strings.Count(out.String(), "not migrated"); n != 1 {
+		t.Fatalf("noted %d times: %q", n, out.String())
+	}
+	// It names what to delete, and only that: never the per-folder dirs.
+	if !strings.Contains(out.String(), filepath.Join(dir, "projects")) || strings.Contains(out.String(), Key("/x")) {
+		t.Fatalf("note %q", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "projects")); err != nil {
+		t.Fatal("the older history was deleted")
+	}
+}
+
+// An older-layout name the guest chose is quoted, never sent to the
+// terminal as escapes.
+func TestOlderLayoutNamesQuoted(t *testing.T) {
+	state := t.TempDir()
+	dir := filepath.Join(state, "history", "pi")
+	os.MkdirAll(filepath.Join(dir, "x\x1b]0;owned\x07"), 0o700)
+	var out bytes.Buffer
+	NoteOlderLayout(state, "pi", &out)
+	if strings.ContainsRune(out.String(), 0x1b) || !strings.Contains(out.String(), `\x1b`) {
+		t.Fatalf("note %q", out.String())
+	}
+}
+
+// A codex session whose meta line is past brig's 1 MiB line limit is
+// refused saying so, not as having no cwd.
+func TestCodexMetaLineTooLong(t *testing.T) {
+	d, _, folder := env(t)
+	id := "0192e5dd-1111-7222-8333-444455556666"
+	dir := filepath.Join(hd(t, d, "codex", folder), "sessions", "2026", "11", "29")
+	os.MkdirAll(dir, 0o700)
+	body := `{"type":"session_meta","payload":{"cwd":"` + guest + `","x":"` + strings.Repeat("x", 1<<20) + `"}}` + "\n"
+	os.WriteFile(filepath.Join(dir, "rollout-2026-11-29T10-00-00-"+id+".jsonl"), []byte(body), 0o600)
+	err := Teleport(d, "codex", id, folder, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "1 MiB") {
+		t.Fatal(err)
 	}
 }

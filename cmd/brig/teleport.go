@@ -57,6 +57,7 @@ func runTeleport(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "brig teleport:", err)
 		return 1
 	}
+	history.NoteOlderLayout(d.State, agent, stderr)
 	if list {
 		err = history.List(d, agent, folder, stdout)
 	} else {

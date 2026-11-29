@@ -3,13 +3,17 @@
 package session
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 
+	"github.com/Mavergreen/brig/internal/history"
 	"github.com/Mavergreen/brig/internal/image"
 	"github.com/Mavergreen/brig/internal/paths"
 	"github.com/Mavergreen/brig/internal/preset"
@@ -18,21 +22,49 @@ import (
 // maxSetting bounds a Settings file brig copies; they are notes, not data.
 const maxSetting = 1 << 20
 
-// prepareHistory readies <State>/history/<preset>/, the export mounted at
-// the preset's GuestHome, and returns it with the paths in it the guest
-// may not change:
+// prepareHistory readies the preset's history for folder,
+// <State>/history/<preset>/<folder key>/, the export mounted at the
+// preset's GuestHome, and returns it with the paths in it the guest may
+// not change:
 //
+//   - each of the preset's Config paths, reset: removed, a directory made
+//     again empty (what brig writes there comes later, writeHistoryFiles);
 //   - each of the preset's Settings, copied from the host home (an
 //     earlier copy replaced, or removed with the host file); never one
 //     that looks like a credential file, which is neither copied nor read;
-//   - a link to each pre-warmed download the mount would hide (Task 7),
-//     so codex and pi run offline, and to each family tool an agent
-//     links there (image.ToolLinks), which the export would refuse the
-//     guest (R10).
-func prepareHistory(d paths.Dirs, p preset.Preset, home, user, id string, say func(string, ...any)) (dir string, readOnly []string, err error) {
-	dir = filepath.Join(d.State, "history", p.Name)
+//   - a link to each pre-warmed download the mount would hide, so codex
+//     and pi run offline, and to each family tool an agent links there
+//     (image.ToolLinks), which the export would refuse the guest (a
+//     symlink to an absolute path).
+//
+// Its Scratch paths are emptied too, and stay writable.
+func prepareHistory(d paths.Dirs, p preset.Preset, folder, home, user string, note io.Writer, say func(string, ...any)) (dir string, readOnly []string, err error) {
+	history.NoteOlderLayout(d.State, p.Name, note)
+	if dir, err = history.Dir(d.State, p.Name, folder); err != nil {
+		return "", nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", nil, err
+	}
+	for _, c := range append(slices.Clone(p.Config), p.Scratch...) {
+		rel := filepath.Clean(c)
+		if !filepath.IsLocal(rel) {
+			return "", nil, fmt.Errorf("session: the %s preset's path %s is not under its history", p.Name, c)
+		}
+		if err := realParents(dir, rel); err != nil {
+			return "", nil, err
+		}
+		if err := os.RemoveAll(filepath.Join(dir, rel)); err != nil {
+			return "", nil, err
+		}
+		if strings.HasSuffix(c, "/") {
+			if err := os.MkdirAll(filepath.Join(dir, rel), 0o700); err != nil {
+				return "", nil, err
+			}
+		}
+	}
+	for _, c := range p.Config {
+		readOnly = append(readOnly, filepath.Clean(c))
 	}
 	// GuestHome relative to the guest user's home, as Settings are to
 	// the host's: ".claude".
@@ -47,7 +79,7 @@ func prepareHistory(d paths.Dirs, p preset.Preset, home, user, id string, say fu
 			continue
 		}
 		readOnly = append(readOnly, rel)
-		if err := copySetting(filepath.Join(home, s), dir, rel, id, say); err != nil {
+		if err := copySetting(filepath.Join(home, s), dir, rel, say); err != nil {
 			return "", nil, err
 		}
 	}
@@ -63,12 +95,40 @@ func prepareHistory(d paths.Dirs, p preset.Preset, home, user, id string, say fu
 		if !ok {
 			continue
 		}
-		if err := linkAtomic(target, dir, rel, id); err != nil {
+		if err := linkAtomic(target, dir, rel); err != nil {
 			return "", nil, err
 		}
 		readOnly = append(readOnly, rel)
 	}
 	return dir, readOnly, nil
+}
+
+// writeHistoryFiles writes each of files under guestHome into the history
+// dir from the host, as brig's own copy (the guest may not write a Config
+// path), and returns the rest, for the guest to write.
+func writeHistoryFiles(dir, guestHome string, files []preset.File) ([]preset.File, error) {
+	var rest []preset.File
+	for _, f := range files {
+		rel, ok := strings.CutPrefix(f.Path, guestHome+"/")
+		if !ok {
+			rest = append(rest, f)
+			continue
+		}
+		if rel = filepath.Clean(rel); !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("session: %s is not under %s", f.Path, guestHome)
+		}
+		if err := realParents(dir, rel); err != nil {
+			return nil, err
+		}
+		dst := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return nil, err
+		}
+		if err := writeAtomic(dst, []byte(f.Contents), f.Mode.Perm()); err != nil {
+			return nil, err
+		}
+	}
+	return rest, nil
 }
 
 // credentialNames are files brig never copies into a VM, by name: each
@@ -102,7 +162,7 @@ func credentialLike(name string) bool {
 // is there; if src is gone, so is the copy. It follows a symlink only to
 // a regular file whose own name is not a credential's. Any directory on
 // the way to rel must be a real one (the guest can change this tree).
-func copySetting(src, dir, rel, id string, say func(string, ...any)) error {
+func copySetting(src, dir, rel string, say func(string, ...any)) error {
 	dst := filepath.Join(dir, rel)
 	if err := realParents(dir, rel); err != nil {
 		return err
@@ -151,20 +211,60 @@ func copySetting(src, dir, rel, id string, say func(string, ...any)) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	tmp := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".brig-"+id)
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	return writeAtomic(dst, b, 0o644)
+}
+
+// tempBeside is a fresh, unguessable name beside dst.
+func tempBeside(dst string) string {
+	return filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".brig-"+rand.Text())
+}
+
+// beforeRename runs between writeAtomic's write and its rename; tests
+// race the rename with it.
+var beforeRename = func(tmp string) {}
+
+// writeAtomic replaces dst with b at mode perm, through a temp file made
+// with O_EXCL|O_NOFOLLOW, so brig never writes through a link the guest
+// planted at that name; the rename replaces a link at dst itself. The
+// temp file's name is visible to a concurrent session of the folder, so
+// what the rename put at dst must be the file brig wrote (same device
+// and inode), else it is removed and writeAtomic fails.
+func writeAtomic(dst string, b []byte, perm os.FileMode) error {
+	tmp := tempBeside(dst)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+	if err != nil {
 		return err
 	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(perm) // past the umask
+	}
+	var want os.FileInfo
+	if err == nil {
+		want, err = f.Stat()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("session: replacing %s: %w", dst, err)
+	}
+	beforeRename(tmp)
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("session: replacing %s: %w", dst, err)
+	}
+	if got, err := os.Lstat(dst); err != nil || !os.SameFile(got, want) {
+		os.Remove(dst)
+		return fmt.Errorf("session: replacing %s: the file changed before it was moved into place (another session of this folder?)", dst)
 	}
 	return nil
 }
 
 // linkAtomic makes rel under dir a symlink to target, replacing what is
 // there (a directory a guest made in its place included).
-func linkAtomic(target, dir, rel, id string) error {
+func linkAtomic(target, dir, rel string) error {
 	if err := realParents(dir, rel); err != nil {
 		return err
 	}
@@ -175,8 +275,7 @@ func linkAtomic(target, dir, rel, id string) error {
 	if t, err := os.Readlink(dst); err == nil && t == target {
 		return nil
 	}
-	tmp := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".brig-"+id)
-	os.Remove(tmp)
+	tmp := tempBeside(dst)
 	if err := os.Symlink(target, tmp); err != nil {
 		return err
 	}

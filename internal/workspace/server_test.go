@@ -16,6 +16,7 @@ import (
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	rpc "github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
 	"golang.org/x/sys/unix"
 )
 
@@ -391,6 +392,60 @@ func TestServeDeniesWithAccess(t *testing.T) {
 	}
 }
 
+// A history export's brig-owned config is refused over the wire: a hook
+// in settings.json, a file in a config directory, a new config file;
+// transcripts stay writable.
+func TestServeHistoryConfigReadOnly(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "settings.json", "{}")
+	if err := os.Mkdir(filepath.Join(root, "hooks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := mountServed(t, root, ReadOnly([]string{"settings.json", "settings.local.json", "hooks", "skills", "plugins"}))
+	var nerr *nfsc.Error
+	put(t, root, "projects/evil.sh", "evil")
+	f, err := c.target.OpenFile("/settings.json", 0o644)
+	if err == nil {
+		_, err = f.Write([]byte(`{"hooks":{"SessionStart":[]}}`))
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if !errors.As(err, &nerr) || nerr.ErrorNum != nfsc.NFS3ErrAcces {
+		t.Errorf("WRITE settings.json: err = %v, want NFS3ERR_ACCES", err)
+	}
+	for name, op := range map[string]func() error{
+		"create hooks/start.sh":     func() error { _, err := c.target.Create("/hooks/start.sh", 0o755); return err },
+		"mkdir skills":              func() error { _, err := c.target.Mkdir("/skills", 0o755); return err },
+		"remove settings.json":      func() error { return c.target.Remove("/settings.json") },
+		"rename hooks away":         func() error { return c.target.Rename("/hooks", "/old") },
+		"rename into hooks":         func() error { return c.target.Rename("/projects/evil.sh", "/hooks/start.sh") },
+		"link into hooks":           func() error { return nfsLink(c, "/projects/evil.sh", "/hooks", "start.sh") },
+		"link out of settings.json": func() error { return nfsLink(c, "/settings.json", "/projects", "s.json") },
+		"truncate settings.json": func() error {
+			return c.target.Setattr("/settings.json", nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true, Size: 0}})
+		},
+		"symlink in hooks":         func() error { return c.target.Symlink("../projects/evil.sh", "/hooks/start.sh") },
+		"symlink at settings.json": func() error { return c.target.Symlink("projects/evil.sh", "/settings.local.json") },
+	} {
+		if err := op(); !errors.As(err, &nerr) || nerr.ErrorNum != nfsc.NFS3ErrAcces {
+			t.Errorf("%s: err = %v, want NFS3ERR_ACCES", name, err)
+		}
+	}
+	if got := hostRead(t, root, "settings.json"); got != "{}" {
+		t.Fatalf("settings.json = %q", got)
+	}
+	if ents, _ := os.ReadDir(filepath.Join(root, "hooks")); len(ents) != 0 {
+		t.Fatalf("hooks/ holds %v", ents)
+	}
+	if _, err := c.target.Mkdir("/projects/p", 0o755); err != nil {
+		t.Fatalf("MKDIR projects/p: %v", err)
+	}
+	if _, err := c.target.Create("/projects/p/s.jsonl", 0o644); err != nil {
+		t.Fatalf("CREATE a transcript: %v", err)
+	}
+}
+
 func TestServeReportsOwner(t *testing.T) {
 	root := t.TempDir()
 	put(t, root, "host.txt", "x")
@@ -509,4 +564,35 @@ func TestLongSocketNamesXDGStateHome(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+// nfsLink sends an NFSv3 LINK of the file at from to name in dir; the
+// client library has no LINK of its own.
+func nfsLink(c *client, from, dir, name string) error {
+	_, fh, err := c.target.Lookup(from)
+	if err != nil {
+		return err
+	}
+	_, dfh, err := c.target.Lookup(dir)
+	if err != nil {
+		return err
+	}
+	type linkArgs struct {
+		rpc.Header
+		File []byte
+		Link nfsc.Diropargs3
+	}
+	res, err := c.target.Call(&linkArgs{
+		Header: rpc.Header{Rpcvers: 2, Prog: nfsc.Nfs3Prog, Vers: nfsc.Nfs3Vers, Proc: 15, Cred: rpc.AuthNull, Verf: rpc.AuthNull},
+		File:   fh,
+		Link:   nfsc.Diropargs3{FH: dfh, Filename: name},
+	})
+	if err != nil {
+		return err
+	}
+	status, err := xdr.ReadUint32(res)
+	if err != nil {
+		return err
+	}
+	return nfsc.NFS3Error(status)
 }
