@@ -711,3 +711,14 @@ func TestConnectLogsTunnels(t *testing.T) {
 		t.Fatalf("log = %q, want it to contain %q", log.String(), want)
 	}
 }
+
+// A session dir too deep for its sockets is refused naming what the user
+// can change: XDG_STATE_HOME.
+func TestLongSocketNamesXDGStateHome(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
+	os.Mkdir(dir, 0o700)
+	_, _, _, err := Serve(context.Background(), Config{}, dir)
+	if err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -15,13 +15,18 @@ import (
 const (
 	PreparedName = "prepared.qcow2"
 	ManifestName = "manifest.json"
+	// BootedDisk is prepared.qcow2 booted to the login window, frozen
+	// (an overlay over it, never written again), and BootedState the
+	// RAM saved there, which sessions resume.
+	BootedDisk  = "booted.qcow2"
+	BootedState = "booted.state"
 )
 
 // Recipe names how Build makes an image from its pins. Change it when
 // Build changes what goes into the image, so older images become stale.
-const Recipe = "brig-setup-1"
+const Recipe = "brig-setup-2"
 
-// Resolution is the guest's fixed screen size (Task 1 S4: OpenCore's
+// Resolution is the guest's fixed screen size (measured: OpenCore's
 // UEFI > Output > Resolution, measured at 1440x900@32).
 const Resolution = "1440x900@32"
 
@@ -32,10 +37,19 @@ type Manifest struct {
 	PinsHash   string    `json:"pins_hash"`
 	Pins       []Pin     `json:"pins"`
 	Resolution string    `json:"resolution"`
-	AdminKey   string    `json:"admin_key"` // the public key the image authorizes for AdminUser
-	User       string    `json:"user"`      // the guest user, named after the host user
-	UID        int       `json:"uid"`       // the guest user's uid, which sessions present on the exports
+	AdminKey   string    `json:"admin_key"`        // the public key the image authorizes for AdminUser
+	User       string    `json:"user"`             // the guest user, named after the host user
+	UID        int       `json:"uid"`              // the guest user's uid, which sessions present on the exports
+	Booted     *Booted   `json:"booted,omitempty"` // nil: no saved state, every session cold boots
 	Built      time.Time `json:"built"`
+}
+
+// Booted records the image's saved boot state: the identity the guest
+// was booted with, which a resumed guest keeps, and BootedState's sha256.
+type Booted struct {
+	UUID        string `json:"uuid"`
+	MAC         string `json:"mac"`
+	StateSHA256 string `json:"state_sha256"`
 }
 
 // NewManifest is the manifest for an image of p, for guest user user

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -497,5 +498,15 @@ func TestServeRefusesAnOpenSocketDir(t *testing.T) {
 	}
 	if _, err := os.Stat(taken); err != nil {
 		t.Errorf("Serve removed an existing file: %v", err)
+	}
+}
+
+// A socket path too long for a unix socket is refused naming what the
+// user can change: XDG_STATE_HOME, where brig keeps session dirs.
+func TestLongSocketNamesXDGStateHome(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), strings.Repeat("d", 120), "ws.sock")
+	_, _, err := Serve(context.Background(), sock, t.TempDir(), Folder{}, testOwner)
+	if err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
+		t.Fatalf("err = %v", err)
 	}
 }

@@ -4,15 +4,14 @@ package session
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/pidfile"
 )
 
 // fresh is how long a session dir without brig.pid is taken to be one
@@ -36,20 +35,20 @@ func sweep(d paths.Dirs, say func(string, ...any)) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
-		brig := readPID(filepath.Join(dir, brigPIDFile))
+		brig := pidfile.Read(filepath.Join(dir, brigPIDFile))
 		if brig == 0 {
 			if fi, err := e.Info(); err != nil || time.Since(fi.ModTime()) < fresh {
 				continue
 			}
-		} else if alive(brig) {
+		} else if pidfile.Alive(brig) {
 			continue
 		}
 		qpid := filepath.Join(dir, "qemu.pid")
-		if q := readPID(qpid); q != 0 {
-			if alive(q) && ourQEMU(q, qpid) {
+		if q := pidfile.Read(qpid); q != 0 {
+			if pidfile.Alive(q) && ourQEMU(q, qpid) {
 				syscall.Kill(q, syscall.SIGKILL)
 				say("session %s: its brig is gone but its QEMU (pid %d) was running; killed it", e.Name(), q)
-			} else if !alive(q) {
+			} else if !pidfile.Alive(q) {
 				say("session %s: stale QEMU pidfile (pid %d is not running)", e.Name(), q)
 			} else {
 				say("session %s: stale QEMU pidfile (pid %d is now another process; left alone)", e.Name(), q)
@@ -66,25 +65,6 @@ func sweep(d paths.Dirs, say func(string, ...any)) {
 		}
 		os.RemoveAll(dir)
 	}
-}
-
-// readPID is the PID in a pidfile, or 0.
-func readPID(p string) int {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return 0
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || n <= 0 {
-		return 0
-	}
-	return n
-}
-
-// alive says whether pid is a running process (one of anyone's).
-func alive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // ourQEMU says whether pid, read from the session's pidfile, is still

@@ -1,5 +1,6 @@
-// Package qemu is brig's backend on a Linux KVM host: each session cold
-// boots a fresh copy-on-write overlay over the prepared image, on a
+// Package qemu is brig's backend on a Linux KVM host: each session runs
+// on a fresh copy-on-write overlay, resuming the image's saved boot state
+// when it can and otherwise cold booting the prepared image, on a
 // user-mode network that reaches only the forwards brig names.
 package qemu
 
@@ -29,6 +30,13 @@ type Config struct {
 	Firmware    Firmware      // zero: FirmwareBeside(the session's Image)
 	BootTimeout time.Duration // QEMU start until ssh answers; default 300 s
 	StopTimeout time.Duration // guest shutdown until QEMU exits; default 60 s
+	// State is brig's State dir: the lock that hands out a saved state's
+	// identity is there, and its session dirs under sessions/. "" never
+	// resumes a saved state.
+	State string
+	// Note says one line to the user (a cold boot where a saved state
+	// was wanted); nil says nothing.
+	Note func(string)
 }
 
 type qemuBackend struct{ cfg Config }
@@ -44,6 +52,9 @@ func New(cfg Config) backend.Backend {
 	if cfg.StopTimeout <= 0 {
 		cfg.StopTimeout = 60 * time.Second
 	}
+	if cfg.Note == nil {
+		cfg.Note = func(string) {}
+	}
 	return &qemuBackend{cfg: cfg}
 }
 
@@ -54,8 +65,12 @@ type session struct {
 	sshPort    int
 	vncDisplay int
 
+	incoming string   // -incoming: the saved state this QEMU resumes, or ""
+	mon      *monitor // the monitor, held from QEMU's start until resumed
+
 	cmd     *exec.Cmd
 	pid     int           // QEMU's PID, the only process Stop ever signals
+	t0      time.Time     // when QEMU started
 	exited  chan struct{} // closed when QEMU has exited and been reaped
 	waitErr error         // QEMU's exit, once exited is closed
 
@@ -115,16 +130,28 @@ func validate(s backend.SessionSpec, fw Firmware) error {
 		}
 	}
 	if n := len(filepath.Join(s.Dir, "mon.sock")); n >= sunPathMax {
-		return fmt.Errorf("qemu: session dir %s is too long for its monitor socket (%d bytes, max %d)", s.Dir, n, sunPathMax-1)
+		return fmt.Errorf("qemu: session dir %s is too long for its monitor socket (%d bytes, max %d); brig keeps session dirs under XDG_STATE_HOME: set it to a shorter path", s.Dir, n, sunPathMax-1)
 	}
 	return nil
 }
 
 // sessionFiles are the files Start makes in Dir.
-var sessionFiles = []string{"overlay.qcow2", "qemu.log", "serial.log", "qemu.pid", "mon.sock", "known_hosts"}
+var sessionFiles = []string{"overlay.qcow2", "qemu.log", "serial.log", "qemu.pid", "mon.sock", "known_hosts", identityFile, resumeLog}
+
+// resumeLog keeps a failed resume's qemu.log when the session cold boots.
+const resumeLog = "resume.log"
+
+// oneLine is err's first line.
+func oneLine(err error) string {
+	line, _, _ := strings.Cut(err.Error(), "\n")
+	return line
+}
 
 // Start makes Dir, an overlay over Image, boots QEMU on it and waits for ssh.
-// If the guest never answers, it kills QEMU and says why. A failed Start
+// With Saved, when that state is intact, Config.State is set and no live
+// session holds its identity, it instead resumes the saved state on an
+// overlay over Saved.Disk, with Saved's identity (fastStart). If the
+// guest never answers, it kills QEMU and says why. A failed Start
 // removes Dir if it made it, else only the files it made there; with Keep,
 // nothing.
 func (b *qemuBackend) Start(ctx context.Context, s backend.SessionSpec) (backend.Session, error) {
@@ -157,20 +184,79 @@ func (b *qemuBackend) Start(ctx context.Context, s backend.SessionSpec) (backend
 		}
 		return nil, err
 	}
-	overlay := filepath.Join(s.Dir, "overlay.qcow2")
-	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", img, overlay).CombinedOutput(); err != nil {
-		return fail(fmt.Errorf("qemu: qemu-img create: %v: %s", err, bytes.TrimSpace(out)))
+	if s.Saved != nil {
+		q, err := b.fastStart(ctx, s, fw)
+		if q != nil {
+			return q, nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return fail(err)
+			}
+			// The cold boot's QEMU starts a new qemu.log; keep this one.
+			if os.Rename(filepath.Join(s.Dir, "qemu.log"), filepath.Join(s.Dir, resumeLog)) == nil {
+				b.cfg.Note(fmt.Sprintf("resuming the saved boot state failed (%s; QEMU's log is %s); cold booting", oneLine(err), filepath.Join(s.Dir, resumeLog)))
+			} else {
+				b.cfg.Note(fmt.Sprintf("resuming the saved boot state failed (%s); cold booting", oneLine(err)))
+			}
+		}
+		for _, f := range []string{identityFile, "overlay.qcow2"} {
+			os.Remove(filepath.Join(s.Dir, f))
+		}
+		if _, err := os.Stat(filepath.Join(s.Dir, backend.MACFile)); err == nil {
+			// the cold boot takes the MAC drawn for it after all
+			if err := os.WriteFile(filepath.Join(s.Dir, backend.MACFile), []byte(s.MAC+"\n"), 0o600); err != nil {
+				return fail(err)
+			}
+		}
 	}
-	// The host ports are picked free but not held, so another process can
-	// take one before QEMU binds it; QEMU then exits saying so, and only
-	// that is retried.
+	if err := makeOverlay(ctx, img, s.Dir); err != nil {
+		return fail(err)
+	}
+	q, err := b.launchRetrying(ctx, s, fw, "", func(q *session) error { return q.waitSSH(ctx, time.Second) })
+	if err != nil {
+		return fail(err)
+	}
+	return q, nil
+}
+
+// makeOverlay makes Dir/overlay.qcow2 over base, readable by the user
+// alone: it holds the guest's disk writes. qemu-img keeps the mode of a
+// file that is there.
+func makeOverlay(ctx context.Context, base, dir string) error {
+	overlay := filepath.Join(dir, "overlay.qcow2")
+	f, err := os.OpenFile(overlay, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	err = f.Chmod(0o600)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base, overlay).CombinedOutput(); err != nil {
+		return fmt.Errorf("qemu: qemu-img create: %v: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// launchRetrying starts QEMU and waits for ready, which kills QEMU when
+// it fails. The host ports are picked free but not held, so another
+// process can take one before QEMU binds it; QEMU then exits saying so,
+// and only that is retried.
+func (b *qemuBackend) launchRetrying(ctx context.Context, s backend.SessionSpec, fw Firmware, incoming string, ready func(*session) error) (*session, error) {
 	for attempt := 1; ; attempt++ {
-		q, err := b.boot(ctx, s, fw)
+		q, err := b.launch(s, fw, incoming)
+		if err == nil {
+			err = ready(q)
+		}
 		if err == nil {
 			return q, nil
 		}
 		if !errors.Is(err, errPortTaken) || attempt == 3 {
-			return fail(err)
+			return nil, err
 		}
 	}
 }
@@ -180,8 +266,10 @@ var errPortTaken = errors.New("a host port QEMU was given was taken")
 // portTaken are QEMU's words when a hostfwd or VNC port is already bound.
 var portTaken = []string{"Could not set up host forwarding rule", "Failed to find an available port"}
 
-func (b *qemuBackend) boot(ctx context.Context, s backend.SessionSpec, fw Firmware) (*session, error) {
-	q := &session{cfg: b.cfg, spec: s, admin: b.cfg.AdminUser, exited: make(chan struct{})}
+// launch starts QEMU on Dir's overlay, resuming the saved state at
+// incoming when that is not "".
+func (b *qemuBackend) launch(s backend.SessionSpec, fw Firmware, incoming string) (*session, error) {
+	q := &session{cfg: b.cfg, spec: s, admin: b.cfg.AdminUser, incoming: incoming, exited: make(chan struct{})}
 	var err error
 	if q.sshPort, err = freePort(); err != nil {
 		return nil, err
@@ -199,7 +287,7 @@ func (b *qemuBackend) boot(ctx context.Context, s backend.SessionSpec, fw Firmwa
 		return nil, err
 	}
 	defer logf.Close()
-	q.cmd = exec.Command("qemu-system-x86_64", argvWith(s, fw, q.sshPort, q.vncDisplay)...)
+	q.cmd = exec.Command("qemu-system-x86_64", argvWith(s, fw, q.sshPort, q.vncDisplay, incoming)...)
 	q.cmd.Stdout, q.cmd.Stderr = logf, logf
 	// Its own process group: a Ctrl-C or hangup at brig's terminal goes
 	// to brig, which stops QEMU itself (guest first), not to QEMU.
@@ -212,37 +300,48 @@ func (b *qemuBackend) boot(ctx context.Context, s backend.SessionSpec, fw Firmwa
 		q.waitErr = q.cmd.Wait()
 		close(q.exited)
 	}()
+	q.t0 = time.Now()
+	return q, nil
+}
 
-	t0 := time.Now()
-	deadline := t0.Add(b.cfg.BootTimeout)
+// exitedErr says why QEMU exited before the guest was up: errPortTaken
+// when a port it was given was taken.
+func (q *session) exitedErr(before string) error {
+	log := q.tail("qemu.log")
+	for _, p := range portTaken {
+		if strings.Contains(log, p) {
+			ports := fmt.Sprintf("ssh port %d", q.sshPort)
+			if q.spec.Screen {
+				ports += fmt.Sprintf(", VNC display %d", q.vncDisplay)
+			}
+			return fmt.Errorf("qemu: %w (%s)\n%s", errPortTaken, ports, log)
+		}
+	}
+	return fmt.Errorf("qemu: QEMU exited (%v) before %s\n%s%s", q.waitErr, before, log, q.tail("serial.log"))
+}
+
+// waitSSH waits, trying every interval, until BootTimeout after QEMU
+// started for the guest to answer ssh. It kills QEMU if it never does.
+func (q *session) waitSSH(ctx context.Context, interval time.Duration) error {
+	deadline := q.t0.Add(q.cfg.BootTimeout)
 	for {
 		select {
 		case <-q.exited:
-			log := q.tail("qemu.log")
-			for _, p := range portTaken {
-				if strings.Contains(log, p) {
-					ports := fmt.Sprintf("ssh port %d", q.sshPort)
-					if s.Screen {
-						ports += fmt.Sprintf(", VNC display %d", q.vncDisplay)
-					}
-					return nil, fmt.Errorf("qemu: %w (%s)\n%s", errPortTaken, ports, log)
-				}
-			}
-			return nil, fmt.Errorf("qemu: QEMU exited (%v) before the guest answered ssh\n%s%s", q.waitErr, log, q.tail("serial.log"))
+			return q.exitedErr("the guest answered ssh")
 		case <-ctx.Done():
 			q.kill()
-			return nil, ctx.Err()
+			return ctx.Err()
 		default:
 		}
 		if q.ping(ctx) {
-			return q, nil
+			return nil
 		}
 		if time.Now().After(deadline) {
 			q.kill()
-			return nil, fmt.Errorf("qemu: the guest did not answer ssh within %s\n%s%s", b.cfg.BootTimeout, q.tail("serial.log"), q.tail("qemu.log"))
+			return fmt.Errorf("qemu: the guest did not answer ssh within %s\n%s%s", q.cfg.BootTimeout, q.tail("serial.log"), q.tail("qemu.log"))
 		}
 		select {
-		case <-time.After(time.Second):
+		case <-time.After(interval):
 		case <-q.exited:
 		case <-ctx.Done():
 		}

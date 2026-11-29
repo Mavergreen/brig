@@ -114,7 +114,7 @@ func checkSocketPath(sock string) error {
 		return fmt.Errorf("workspace: socket %q must be a clean absolute path", sock)
 	}
 	if len(sock) >= sunPathMax {
-		return fmt.Errorf("workspace: socket %s is too long (%d bytes, max %d); use a shorter session dir", sock, len(sock), sunPathMax-1)
+		return fmt.Errorf("workspace: socket %s is too long (%d bytes, max %d); brig keeps session dirs under XDG_STATE_HOME: set it to a shorter path", sock, len(sock), sunPathMax-1)
 	}
 	dir := filepath.Dir(sock)
 	fi, err := os.Lstat(dir)

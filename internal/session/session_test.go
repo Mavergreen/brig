@@ -1375,3 +1375,42 @@ func TestSessionRefusesAMisshapenLogin(t *testing.T) {
 		t.Fatalf("pi: %v", err)
 	}
 }
+
+// A session offers the backend the image's saved boot state, as its
+// manifest records it.
+func TestSessionOffersSavedState(t *testing.T) {
+	e := newEnv(t)
+	m := testManifest()
+	m.Booted = &image.Booted{UUID: "7114d6b0-0000-4000-8000-000000000001", MAC: "52:54:00:b1:00:01", StateSHA256: strings.Repeat("a", 64)}
+	deps.image = func(paths.Dirs, string) (string, image.Manifest, error) {
+		return filepath.Join(e.d.Data, "images", "x", image.PreparedName), m, nil
+	}
+	if code, err := e.run(e.options(preset.Run(nil), "true")); err != nil || code != 0 {
+		t.Fatalf("Run: %d, %v\n%s", code, err, e.out)
+	}
+	sv := e.b.specs[0].Saved
+	dir := filepath.Join(e.d.Data, "images", "x")
+	want := backend.Saved{State: filepath.Join(dir, image.BootedState), Disk: filepath.Join(dir, image.BootedDisk),
+		SHA256: m.Booted.StateSHA256, UUID: m.Booted.UUID, MAC: m.Booted.MAC}
+	if sv == nil || *sv != want {
+		t.Errorf("Saved %+v, want %+v", sv, want)
+	}
+}
+
+// --gui's login reboots the guest, so it never resumes a saved state.
+func TestGUIAlwaysColdBoots(t *testing.T) {
+	e := newEnv(t)
+	m := testManifest()
+	m.Booted = &image.Booted{UUID: "7114d6b0-0000-4000-8000-000000000001", MAC: "52:54:00:b1:00:01", StateSHA256: strings.Repeat("a", 64)}
+	deps.image = func(paths.Dirs, string) (string, image.Manifest, error) {
+		return filepath.Join(e.d.Data, "images", "x", image.PreparedName), m, nil
+	}
+	o := e.options(preset.Run(nil), "true")
+	e.gui(&o)
+	if code, err := e.run(o); err != nil || code != 0 {
+		t.Fatalf("Run: %d, %v\n%s", code, err, e.out)
+	}
+	if sv := e.b.specs[0].Saved; sv != nil {
+		t.Errorf("--gui offered the saved state %+v", sv)
+	}
+}

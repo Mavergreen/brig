@@ -46,12 +46,13 @@ func FirmwareBeside(image string) Firmware {
 // forwarded from 127.0.0.1:sshPort, and VNC on 127.0.0.1 display
 // vncDisplay when s.Screen.
 func Argv(s backend.SessionSpec, sshPort, vncDisplay int) []string {
-	return argvWith(s, FirmwareBeside(s.Image), sshPort, vncDisplay)
+	return argvWith(s, FirmwareBeside(s.Image), sshPort, vncDisplay, "")
 }
 
 // argvWith carries the devices bin/gate-vm.sh in packer-plugin-macosx boots
-// the box with, on an isolated user-mode network.
-func argvWith(s backend.SessionSpec, fw Firmware, sshPort, vncDisplay int) []string {
+// the box with, on an isolated user-mode network. A nonempty incoming is
+// a saved state's file, which QEMU loads and then waits, paused, for cont.
+func argvWith(s backend.SessionSpec, fw Firmware, sshPort, vncDisplay int, incoming string) []string {
 	cpus, mem := s.CPUs, s.MemMB
 	if cpus <= 0 {
 		cpus = defaultCPUs
@@ -99,6 +100,9 @@ func argvWith(s backend.SessionSpec, fw Firmware, sshPort, vncDisplay int) []str
 	}
 	if s.Screen {
 		argv = append(argv, "-vnc", fmt.Sprintf("127.0.0.1:%d", vncDisplay))
+	}
+	if incoming != "" {
+		argv = append(argv, "-incoming", "exec:cat "+quote(incoming))
 	}
 	return append(argv,
 		"-serial", "file:"+in("serial.log"),

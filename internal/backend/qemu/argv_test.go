@@ -179,7 +179,7 @@ func TestArgvMatchesBoxDevices(t *testing.T) {
 
 func TestArgvFirmwareNamed(t *testing.T) {
 	fw := Firmware{Code: "/fw/C.fd", Vars: "/fw/V.fd", OpenCore: "/fw/oc.img"}
-	argv := argvWith(spec(), fw, 40022, 0)
+	argv := argvWith(spec(), fw, 40022, 0, "")
 	d := strings.Join(opt(argv, "-drive"), " ")
 	for _, p := range []string{"file=/fw/C.fd", "file=/fw/V.fd", "file=/fw/oc.img"} {
 		if !strings.Contains(d, p) {
@@ -267,5 +267,17 @@ func TestMountNeedsAnAgentUser(t *testing.T) {
 	s := &session{cfg: q.cfg}
 	if err := s.Mount(context.Background(), "10.0.2.101", "/Users/someone/work"); err == nil {
 		t.Fatal("Mount without an AgentUser went ahead")
+	}
+}
+
+// A session dir too deep for QEMU's monitor socket is refused naming
+// what the user can change: XDG_STATE_HOME.
+func TestLongDirNamesXDGStateHome(t *testing.T) {
+	s := spec()
+	s.Dir = "/" + strings.Repeat("d", 120)
+	s.AdminKey = "/k"
+	err := validate(s, Firmware{Code: "/c", Vars: "/v", OpenCore: "/o"})
+	if err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
+		t.Fatalf("err = %v", err)
 	}
 }

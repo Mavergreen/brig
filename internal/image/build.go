@@ -78,7 +78,11 @@ const (
 //     through the setup-only allowlist, turns their update checks off, and checks each runs with the network cut; the
 //     fixed resolution goes into brig's own copy of opencore.img;
 //  7. shuts down, converts the overlay and its box into one standalone
-//     prepared.qcow2, and writes the manifest last.
+//     prepared.qcow2;
+//  8. boots that on a new overlay to its login window, saves the RAM to
+//     booted.state and keeps the overlay as booted.qcow2, for sessions
+//     to resume (a failure here only costs fast starts), and writes the
+//     manifest last.
 //
 // The boxes depend only on the plugin pins and the admin key, so they
 // live apart, under <Data>/boxes/<hash of both>/: a changed product pin reuses them, and
@@ -116,9 +120,12 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 	if err := checkCachePath(d); err != nil {
 		return err
 	}
-	// The manifest goes last; an older one here is no longer true.
-	if err := os.Remove(filepath.Join(dir, ManifestName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	// The manifest goes last; an older one here is no longer true, nor
+	// is a saved boot state of the image it described.
+	for _, f := range []string{ManifestName, BootedState, BootedState + ".verified", BootedDisk} {
+		if err := os.Remove(filepath.Join(dir, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 
 	cache := filepath.Join(d.Data, "cache")
@@ -234,11 +241,148 @@ func Build(ctx context.Context, d paths.Dirs, p []Pin, user string, out io.Write
 	}
 	m := NewManifest(p, user, uid)
 	m.AdminKey = adminPub(d)
+	say("booting the prepared image to its login window and saving that state, for fast starts")
+	tb := time.Now()
+	if m.Booted, err = saveBooted(ctx, b, d, dir, key, say); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		say("no fast start: %v; every session will cold boot", oneLine(err))
+	} else {
+		say("saved the boot state in %s", time.Since(tb).Round(time.Second))
+	}
 	if err := WriteManifest(dir, m); err != nil {
 		return err
 	}
 	say("done in %s: %s", time.Since(t0).Round(time.Second), filepath.Join(dir, PreparedName))
 	return nil
+}
+
+// saveBooted boots dir's prepared image with the image's own fixed
+// identity on a new overlay, waits for the guest to be idle at the login
+// window with nobody logged in, saves its RAM to dir/booted.state and
+// keeps the overlay, never written again, as dir/booted.qcow2: a session
+// resumes the one on a fresh overlay over the other (R41). On failure it
+// leaves neither.
+func saveBooted(ctx context.Context, b backend.Backend, d paths.Dirs, dir, key string, say func(string, ...any)) (booted *Booted, err error) {
+	state, disk := filepath.Join(dir, BootedState), filepath.Join(dir, BootedDisk)
+	sdir, err := os.MkdirTemp(d.State, "setup-")
+	if err != nil {
+		return nil, err
+	}
+	var s backend.Session
+	defer func() {
+		if s != nil {
+			forced, cancel := context.WithCancel(context.Background())
+			cancel()
+			s.Stop(forced)
+		}
+		os.RemoveAll(sdir)
+		if err != nil {
+			for _, f := range []string{state, state + ".verified", disk} {
+				os.Remove(f)
+			}
+		}
+	}()
+	uuid, mac, err := backend.DrawIdentity(d.State, sdir)
+	if err != nil {
+		return nil, err
+	}
+	if s, err = b.Start(ctx, backend.SessionSpec{
+		ID: "setup-boot", UUID: uuid, MAC: mac, Image: filepath.Join(dir, PreparedName), Dir: sdir, AdminKey: key, Keep: true,
+	}); err != nil {
+		s = nil
+		return nil, err
+	}
+	if err := waitLoginWindow(ctx, s, 10*time.Minute, 5*time.Second); err != nil {
+		return nil, err
+	}
+	saver, ok := s.(interface {
+		SaveState(context.Context, string) error
+	})
+	if !ok {
+		return nil, errors.New("image: this backend can't save a state")
+	}
+	if err := saver.SaveState(ctx, state); err != nil {
+		return nil, err
+	}
+	s = nil // QEMU has quit
+	if err := moveFile(filepath.Join(sdir, "overlay.qcow2"), disk); err != nil {
+		return nil, err
+	}
+	// Read-only before hashing: the hash's record keys on the ctime.
+	for _, f := range []string{disk, state} {
+		if err := os.Chmod(f, 0o444); err != nil {
+			return nil, err
+		}
+	}
+	sum, err := qemu.StateSHA256(state)
+	if err != nil {
+		return nil, err
+	}
+	return &Booted{UUID: uuid, MAC: mac, StateSHA256: sum}, nil
+}
+
+// idleScript says whether loginwindow runs, who owns the console (root:
+// nobody is logged in) and how idle the CPU is over a second.
+const idleScript = `ps -axco command= | grep -qx loginwindow && echo loginwindow
+echo "console $(stat -f %Su /dev/console)"
+top -l 2 -n 0 -s 1 | grep '^CPU usage' | tail -1`
+
+var idleRE = regexp.MustCompile(`([0-9.]+)% idle`)
+
+// waitLoginWindow waits until the guest shows its login window with
+// nobody logged in and its CPU at least 90% idle on two checks running.
+func waitLoginWindow(ctx context.Context, s backend.Session, timeout, every time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	calm, last := 0, ""
+	for {
+		var out bytes.Buffer
+		code, err := s.Exec(ctx, backend.ExecSpec{Argv: []string{"/bin/sh", "-c", idleScript}, Stdout: &out, Stderr: &out})
+		if err != nil {
+			return err
+		}
+		last = strings.TrimSpace(out.String())
+		idle := 0.0
+		if m := idleRE.FindStringSubmatch(last); m != nil {
+			idle, _ = strconv.ParseFloat(m[1], 64)
+		}
+		if code == 0 && strings.Contains(last, "loginwindow\n") && strings.Contains(last, "console root\n") && idle >= 90 {
+			calm++
+		} else {
+			calm = 0
+		}
+		if calm == 2 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("image: the guest was not idle at its login window within %s (last: %q)", timeout, last)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(every):
+		}
+	}
+}
+
+// moveFile renames from to to, copying across file systems.
+func moveFile(from, to string) error {
+	err := os.Rename(from, to)
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	if err := copyFile(from, to); err != nil {
+		os.Remove(to)
+		return err
+	}
+	return os.Remove(from)
+}
+
+// oneLine is err's first line.
+func oneLine(err error) string {
+	line, _, _ := strings.Cut(err.Error(), "\n")
+	return line
 }
 
 // removeOthers deletes every entry of dir but keep, skipping a directory
@@ -775,7 +919,10 @@ func provision(ctx context.Context, b backend.Backend, d paths.Dirs, disk, key, 
 	}
 	stopProxy = stop
 
-	uuid, mac := backend.NewIdentity()
+	uuid, mac, err := backend.DrawIdentity(d.State, sdir)
+	if err != nil {
+		return "", 0, err
+	}
 	say("booting the layer on an overlay")
 	s, err = b.Start(ctx, backend.SessionSpec{
 		ID: "setup", UUID: uuid, MAC: mac, Image: disk, Dir: sdir, AdminKey: key,

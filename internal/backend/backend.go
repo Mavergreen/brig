@@ -6,9 +6,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
+
+	"github.com/Mavergreen/brig/internal/pidfile"
 )
 
 // Forward makes HostAddr reachable from the guest at GuestIP:GuestPort.
@@ -29,6 +36,20 @@ type SessionSpec struct {
 	Forwards      []Forward
 	Screen        bool
 	Keep          bool
+	// Saved is the image's saved, booted, clean state, which the session
+	// resumes instead of cold booting when it can; nil always cold boots.
+	Saved *Saved
+}
+
+// Saved is a running guest stopped and saved at the login window by brig
+// setup: its RAM in State and its disk, frozen, in Disk. A resumed guest
+// keeps the saved UUID and MAC, whatever the command line says, so they
+// are the session's identity while it lasts; SHA256 is State's, from the
+// image's manifest ("" when the image has none).
+type Saved struct {
+	State, Disk string
+	SHA256      string
+	UUID, MAC   string
 }
 
 // ExecSpec is one command in the guest. An empty User is the admin user.
@@ -69,10 +90,8 @@ var issued = struct {
 // NewIdentity returns a fresh random UUID and the MAC derived from it.
 // Within one process neither repeats: the MAC has only 24 random bits (1000
 // draws collide about 3% of the time), so a UUID whose MAC this process
-// already issued is drawn again. Separate brig processes don't share that
-// record, so their MACs can repeat (about n²/33M for n sessions); that is
-// harmless while each VM has its own slirp and no shared L2. A repeated
-// random v4 UUID is not a practical concern.
+// already issued is drawn again. Across processes, DrawIdentity keeps
+// MACs apart. A repeated random v4 UUID is not a practical concern.
 func NewIdentity() (uuid, mac string) {
 	issued.Lock()
 	defer issued.Unlock()
@@ -96,4 +115,51 @@ func NewIdentity() (uuid, mac string) {
 func MACFor(uuid string) string {
 	h := sha256.Sum256([]byte(uuid))
 	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", h[0], h[1], h[2])
+}
+
+// MACFile records, in a session or setup dir, the MAC its VM was given.
+const MACFile = "mac"
+
+// newIdentity is NewIdentity; tests replace it.
+var newIdentity = NewIdentity
+
+// DrawIdentity draws a fresh identity for the VM whose dir is dir, under
+// <state>, whose MAC is none of avoid (the image's own) and none recorded
+// by another session or setup dir whose brig is alive, and records it in
+// dir. A lock on <state>/mac.lock makes the draw and the record one step
+// for every brig process, so concurrent VMs never share a MAC.
+func DrawIdentity(state, dir string, avoid ...string) (uuid, mac string, err error) {
+	f, err := os.OpenFile(filepath.Join(state, "mac.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return "", "", err
+	}
+	taken := map[string]bool{}
+	for _, m := range avoid {
+		taken[strings.ToLower(m)] = true
+	}
+	sessions, _ := filepath.Glob(filepath.Join(state, "sessions", "*", MACFile))
+	setups, _ := filepath.Glob(filepath.Join(state, "setup-*", MACFile))
+	for _, p := range append(sessions, setups...) {
+		other := filepath.Dir(p)
+		if other == filepath.Clean(dir) {
+			continue
+		}
+		if _, alive := pidfile.Running(filepath.Join(other, "brig.pid")); !alive {
+			continue
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			taken[strings.ToLower(strings.TrimSpace(string(b)))] = true
+		}
+	}
+	for range 1000 {
+		uuid, mac = newIdentity()
+		if !taken[mac] {
+			return uuid, mac, os.WriteFile(filepath.Join(dir, MACFile), []byte(mac+"\n"), 0o600)
+		}
+	}
+	return "", "", errors.New("backend: no free MAC after 1000 draws")
 }

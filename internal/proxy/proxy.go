@@ -177,7 +177,7 @@ func Serve(ctx context.Context, c Config, dir string) (httpSock, connectSock str
 	httpSock, connectSock = filepath.Join(dir, HTTPSocket), filepath.Join(dir, ConnectSocket)
 	for _, s := range []string{httpSock, connectSock} {
 		if len(s) >= sunPathMax {
-			return "", "", nil, fmt.Errorf("proxy: socket %s is too long (%d bytes, max %d); use a shorter session dir", s, len(s), sunPathMax-1)
+			return "", "", nil, fmt.Errorf("proxy: socket %s is too long (%d bytes, max %d); brig keeps session dirs under XDG_STATE_HOME: set it to a shorter path", s, len(s), sunPathMax-1)
 		}
 		if _, err := os.Lstat(s); !errors.Is(err, os.ErrNotExist) {
 			return "", "", nil, fmt.Errorf("proxy: %s already exists; use a fresh session dir", s)

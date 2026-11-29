@@ -67,7 +67,7 @@ func runSession(args []string, stdout, stderr io.Writer) int {
 			defer restore()
 		}
 	}
-	b := qemu.New(qemu.Config{AgentUser: u})
+	b := qemu.New(qemu.Config{AgentUser: u, State: d.State, Note: func(s string) { fmt.Fprintln(stderr, "brig:", s) }})
 	code, err := session.Run(context.Background(), d, b, o, session.Stdio{In: os.Stdin, Out: stdout, Err: stderr, TTY: tty})
 	if err != nil {
 		fmt.Fprintln(stderr, "brig:", err)

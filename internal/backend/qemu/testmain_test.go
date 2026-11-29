@@ -3,6 +3,7 @@
 package qemu
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,10 @@ import (
 // forgets fakeTools still runs no real one. The vm build, which boots a real
 // guest, leaves PATH alone.
 func TestMain(m *testing.M) {
+	if os.Getenv("FAKE_QEMU_LOG") != "" && fakeMain != nil {
+		flag.Parse()
+		os.Exit(fakeMain())
+	}
 	dir, err := os.MkdirTemp("", "brig-stubs-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -30,6 +35,10 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
+
+// fakeMain, when a test file sets it, is what this binary does when run
+// as the fake QEMU (FAKE_QEMU_LOG set) instead of the tests.
+var fakeMain func() int
 
 // mustBeStubbed are the programs a unit test could reach, plus the names
 // that would harm the host if a test ever ran them for real.

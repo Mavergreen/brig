@@ -270,7 +270,14 @@ func (s *session) run(ctx context.Context) (int, error) {
 		return 1, err
 	}
 	s.push(s.finish)
-	uuid, mac := backend.NewIdentity()
+	var avoid []string
+	if m.Booted != nil {
+		avoid = append(avoid, m.Booted.MAC) // fast start's
+	}
+	uuid, mac, err := backend.DrawIdentity(s.d.State, s.dir, avoid...)
+	if err != nil {
+		return 1, err
+	}
 	owner := workspace.Owner{UID: uint32(uid), GID: guestGID}
 	// The servers outlive a signal until the VM is down: a guest shutting
 	// down with its NFS server gone hangs.
@@ -383,11 +390,13 @@ func (s *session) run(ctx context.Context) (int, error) {
 		env["NO_PROXY"], env["no_proxy"] = np, np
 	}
 
-	// 8. the VM, cold booted, as every session is: --gui's login
-	// happens in this boot.
+	// 8. the VM: the image's saved boot state resumed when the backend
+	// can, else cold booted. --gui always cold boots: its login reboots
+	// the guest anyway.
 	vm, err := s.b.Start(ctx, backend.SessionSpec{
 		ID: s.id, UUID: uuid, MAC: mac, Image: img, Dir: s.dir,
 		AdminKey: image.AdminKeyPath(s.d), Forwards: fwd, Screen: o.Screen || o.GUI, Keep: o.Keep,
+		Saved: saved(img, m, o.GUI),
 	})
 	if err != nil {
 		return 1, err
@@ -454,6 +463,21 @@ func (s *session) run(ctx context.Context) (int, error) {
 		return 255, err
 	}
 	return code, err
+}
+
+// saved is the image's saved boot state for a session to resume, or nil
+// for --gui. With none recorded its SHA256 is "", and the backend says
+// it cold boots.
+func saved(img string, m image.Manifest, gui bool) *backend.Saved {
+	if gui {
+		return nil
+	}
+	dir := filepath.Dir(img)
+	sv := &backend.Saved{State: filepath.Join(dir, image.BootedState), Disk: filepath.Join(dir, image.BootedDisk)}
+	if m.Booted != nil {
+		sv.SHA256, sv.UUID, sv.MAC = m.Booted.StateSHA256, m.Booted.UUID, m.Booted.MAC
+	}
+	return sv
 }
 
 // argv is the command: the preset's Argv, less its prompts flags with
