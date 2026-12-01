@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mavergreen/brig/internal/backend"
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
 // stubbed are the host programs no unit test may run for real: the ones
@@ -70,7 +71,7 @@ const touchOverlay = `for a; do last=$a; done; : > "$last"`
 // A failed Start leaves a Dir it didn't create, and the caller's files.
 func TestStartFailureKeepsCallersDir(t *testing.T) {
 	fakeTools(t, map[string]string{"qemu-img": `echo "qemu-img: boom" >&2; exit 1`})
-	dir := filepath.Join(t.TempDir(), "s")
+	dir := filepath.Join(testtmp.Short(t), "s")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +90,7 @@ func TestStartFailureKeepsCallersDir(t *testing.T) {
 // A Dir Start created is removed when Start fails.
 func TestStartFailureRemovesDirItMade(t *testing.T) {
 	fakeTools(t, map[string]string{"qemu-img": `exit 1`})
-	dir := filepath.Join(t.TempDir(), "s")
+	dir := filepath.Join(testtmp.Short(t), "s")
 	if _, err := New(Config{}).Start(context.Background(), startSpec(dir)); err == nil {
 		t.Fatal("Start succeeded")
 	}
@@ -107,7 +108,7 @@ func TestStartPortTakenExhausted(t *testing.T) {
 echo "qemu-system-x86_64: -netdev user: Could not set up host forwarding rule 'tcp:127.0.0.1:1-:22'" >&2
 exit 1`,
 	})
-	_, err := New(Config{}).Start(context.Background(), startSpec(filepath.Join(t.TempDir(), "s")))
+	_, err := New(Config{}).Start(context.Background(), startSpec(filepath.Join(testtmp.Short(t), "s")))
 	if !errors.Is(err, errPortTaken) {
 		t.Fatalf("Start: %v, want errPortTaken", err)
 	}
@@ -128,7 +129,7 @@ func TestStartPortTakenNamesVNCWithScreen(t *testing.T) {
 		"qemu-img":           touchOverlay,
 		"qemu-system-x86_64": `echo "qemu-system-x86_64: -vnc 127.0.0.1:10: Failed to find an available port: Address already in use" >&2; exit 1`,
 	})
-	s := startSpec(filepath.Join(t.TempDir(), "s"))
+	s := startSpec(filepath.Join(testtmp.Short(t), "s"))
 	s.Screen = true
 	_, err := New(Config{}).Start(context.Background(), s)
 	if !errors.Is(err, errPortTaken) || !strings.Contains(err.Error(), "VNC display") {
@@ -144,7 +145,7 @@ func TestStartQEMUOwnProcessGroup(t *testing.T) {
 		"qemu-img":           touchOverlay,
 		"qemu-system-x86_64": `cat /proc/$$/stat > '` + stat + `'; exit 1`,
 	})
-	New(Config{}).Start(context.Background(), startSpec(filepath.Join(t.TempDir(), "s")))
+	New(Config{}).Start(context.Background(), startSpec(filepath.Join(testtmp.Short(t), "s")))
 	b, err := os.ReadFile(stat)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +163,7 @@ func TestStartRefusesCommaFirmware(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	fakeTools(t, map[string]string{"qemu-img": `: > '` + marker + `'; exit 1`})
 	b := New(Config{Firmware: Firmware{Code: "/fw,v2/C.fd", Vars: "/fw/V.fd", OpenCore: "/fw/oc.img"}})
-	_, err := b.Start(context.Background(), startSpec(filepath.Join(t.TempDir(), "s")))
+	_, err := b.Start(context.Background(), startSpec(filepath.Join(testtmp.Short(t), "s")))
 	if err == nil || !strings.Contains(err.Error(), "comma") {
 		t.Fatalf("Start: %v, want a comma refusal", err)
 	}
@@ -222,7 +223,7 @@ func fakeGuest(t *testing.T, seconds string, stopTimeout time.Duration) *session
 	}
 	q := &session{
 		cfg:   Config{StopTimeout: stopTimeout},
-		spec:  backend.SessionSpec{Dir: t.TempDir(), AdminKey: "/nonexistent/key"},
+		spec:  backend.SessionSpec{Dir: testtmp.Short(t), AdminKey: "/nonexistent/key"},
 		admin: "nobody", sshPort: 1,
 		cmd: cmd, pid: cmd.Process.Pid, exited: make(chan struct{}),
 	}

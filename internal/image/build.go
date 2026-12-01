@@ -73,6 +73,9 @@ var (
 	checkHost = func() error { return hostcheck.Check(hostcheck.Root("/"), exec.LookPath) }
 )
 
+// beforeRecord runs between packer's start and its record; tests slow it.
+var beforeRecord = func() {}
+
 // Build makes the prepared image for p under Dir(d, p):
 //
 //  1. checks the host;
@@ -584,19 +587,39 @@ func packerCache(d paths.Dirs) string { return filepath.Join(d.Data, "pc") }
 // ctx interrupts the whole group, waits up to 3 minutes for packer to
 // stop its QEMU, and on the way out the group is killed, by the leader's
 // recorded PID, so nothing it started survives.
+// packerGate holds packer back until brig has recorded it: it execs
+// packer (keeping its PID, the group's) only once "go" comes on fd 3, and
+// if brig dies first the pipe closes and packer never runs.
+const packerGate = `IFS= read -r go <&3 && [ "$go" = go ] || exit 125
+exec 3<&-
+exec "$0" "$@"`
+
 func (k *packer) run(ctx context.Context, dir string, args ...string) error {
-	c := exec.CommandContext(ctx, "packer", args...)
+	path, err := exec.LookPath("packer")
+	if err != nil {
+		return err
+	}
+	gate, release, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer release.Close()
+	c := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", packerGate, path}, args...)...)
 	c.Dir, c.Env, c.Stdout, c.Stderr = dir, k.env(), k.out, k.out
+	c.ExtraFiles = []*os.File{gate}
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGINT) }
 	c.WaitDelay = 3 * time.Minute
-	if err := c.Start(); err != nil {
+	err = c.Start()
+	gate.Close()
+	if err != nil {
 		return err
 	}
 	pgid := c.Process.Pid
 	// The record lets the sweep kill packer's group after a brig setup
 	// that was SIGKILLed, which no deferred kill here survives.
 	rec := filepath.Join(k.rec, pidfile.PackerFile)
+	beforeRecord()
 	if k.rec != "" {
 		if err := pidfile.RecordPID(rec, pgid); err != nil {
 			syscall.Kill(-pgid, syscall.SIGKILL)
@@ -605,7 +628,9 @@ func (k *packer) run(ctx context.Context, dir string, args ...string) error {
 		}
 		defer os.Remove(rec)
 	}
-	err := c.Wait()
+	io.WriteString(release, "go\n")
+	release.Close()
+	err = c.Wait()
 	// Best effort: whatever of packer's group outlived it (a plugin's
 	// firmware build) goes too. pgid is the one packer was started with,
 	// never a pattern. Once Wait has reaped packer, the group may be

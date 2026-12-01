@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,6 +78,7 @@ type shellRun struct {
 	home    string
 	status  string
 	rc      string
+	bash    string
 	cmd     *exec.Cmd
 	done    chan struct{}
 	waitErr error
@@ -87,10 +89,19 @@ func startShell(t *testing.T, keys string, command ...string) *shellRun {
 	return startShellFor(t, testID, keys, command...)
 }
 
+// testBash is the bash the shell tests run: $BRIG_TEST_BASH (another
+// version, as a guest or a CI runner has it), else the one on PATH.
+func testBash() (string, error) {
+	if b := os.Getenv("BRIG_TEST_BASH"); b != "" {
+		return b, nil
+	}
+	return exec.LookPath("bash")
+}
+
 // startShellFor starts the shell with runEnv set to id ("": unset).
 func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 	t.Helper()
-	bash, err := exec.LookPath("bash")
+	bash, err := testBash()
 	if err != nil {
 		t.Skip("no bash")
 	}
@@ -103,7 +114,7 @@ func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PS1='P$ '\nexport PS1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := &shellRun{t: t, out: &syncBuf{}, home: home, status: filepath.Join(home, "status"), done: make(chan struct{})}
+	r := &shellRun{t: t, bash: bash, out: &syncBuf{}, home: home, status: filepath.Join(home, "status"), done: make(chan struct{})}
 	r.rc = filepath.Join(t.TempDir(), "login")
 	if err := os.WriteFile(r.rc, []byte("set +o posix\n. ~/.bash_profile\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -138,8 +149,68 @@ func startShellFor(t *testing.T, id, keys string, command ...string) *shellRun {
 			syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 			<-r.done
 		}
+		// A job the shell hung up on as it exited can still be writing
+		// its record in home; let the session's last process go before
+		// t.TempDir removes home.
+		waitSessionGone(t, r.cmd.Process.Pid)
 	})
 	return r
+}
+
+// sessionMembers is the pids whose session is sid, read from /proc.
+func sessionMembers(sid int) []int {
+	var pids []int
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		// after "(comm)": state ppid pgrp session
+		s := string(b)
+		f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
+		if len(f) > 3 && f[3] == strconv.Itoa(sid) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// waitSessionGone waits up to 5s for every process of the shell's
+// session to exit; what is left then is killed and the test fails.
+func waitSessionGone(t *testing.T, sid int) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		left := sessionMembers(sid)
+		if len(left) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			for _, pid := range left {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+			t.Errorf("session %d still had processes %v after 5s", sid, left)
+			time.Sleep(200 * time.Millisecond)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// enterIfRunning presses Enter if the shell hasn't exited a moment
+// after a kill at its prompt. A dying job can be reaped only after
+// PROMPT_COMMAND has looked (most often on one CPU), and bash up to 5.2
+// looks again only at the next prompt.
+func (r *shellRun) enterIfRunning() {
+	select {
+	case <-r.done:
+	case <-time.After(2 * time.Second):
+		r.send("\n")
+	}
 }
 
 // login is the arguments for an interactive bash that starts as
@@ -252,8 +323,25 @@ func TestLoginShellKillJobOutright(t *testing.T) {
 	r.send("\x1a")
 	r.waitOut(i, "P$ ")
 	r.send("kill -9 %1\n")
+	r.enterIfRunning()
 	if code := r.exit(); code != 137 {
 		t.Errorf("exit %d; output %q", code, r.out)
+	}
+}
+
+// Other signals sent to the stopped command give their own status,
+// whether bash still has it or (5.3, having told the user) not.
+func TestLoginShellSignalJob(t *testing.T) {
+	for sig, want := range map[string]int{"HUP": 129, "QUIT": 131, "USR1": 138, "TERM": 143} {
+		r := startShell(t, "", "sh", "-c", "echo up; sleep 30")
+		i := r.waitOut(0, "up")
+		r.send("\x1a")
+		r.waitOut(i, "P$ ")
+		r.send("kill -" + sig + " %1; kill -CONT %1\n")
+		r.enterIfRunning()
+		if code := r.exit(); code != want {
+			t.Errorf("%s: exit %d, want %d; output %q", sig, code, want, r.out)
+		}
 	}
 }
 
@@ -330,7 +418,7 @@ func TestLoginShellOnce(t *testing.T) {
 	i := r.waitOut(0, "RAN-COMMAND")
 	r.send("\x1a")
 	i = r.waitOut(i, "P$ ")
-	r.send("bash " + strings.Join(r.login(), " ") + "\n")
+	r.send(r.bash + " " + strings.Join(r.login(), " ") + "\n")
 	i = r.waitOut(i, "P$ ")
 	r.send("echo inner-$((1+1))-${" + runEnv + "-unset}; exit\n")
 	i = r.waitOut(i, "inner-2-unset")

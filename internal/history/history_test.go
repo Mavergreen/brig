@@ -48,6 +48,15 @@ func env(t *testing.T) (d paths.Dirs, home, folder string) {
 	return
 }
 
+// must fails the test on a setup step's error, which would otherwise
+// leave it testing something else (a long TMPDIR once did).
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // hd is agent's history dir for folder.
 func hd(t *testing.T, d paths.Dirs, agent, folder string) string {
 	t.Helper()
@@ -82,7 +91,7 @@ func TestTeleportRewritesCwd(t *testing.T) {
 	if err := Teleport(d, "claude", claude, folder, &out); err != nil {
 		t.Fatal(err)
 	}
-	dst := filepath.Join(home, ".claude", "projects", ClaudeEncode(folder), claude+".jsonl")
+	dst := filepath.Join(home, ".claude", "projects", ClaudeProject(folder), claude+".jsonl")
 	got := read(t, dst)
 	if !strings.Contains(got, `"cwd":"`+folder+`"`) || !strings.Contains(got, `"cwd":"`+folder+`/sub/dir"`) {
 		t.Fatal(got)
@@ -115,9 +124,9 @@ func TestTeleportRewritesCwd(t *testing.T) {
 
 func TestTeleportRefusesExisting(t *testing.T) {
 	d, home, folder := env(t)
-	dst := filepath.Join(home, ".claude", "projects", ClaudeEncode(folder), claude+".jsonl")
-	os.MkdirAll(filepath.Dir(dst), 0o700)
-	os.WriteFile(dst, []byte("mine\n"), 0o600)
+	dst := filepath.Join(home, ".claude", "projects", ClaudeProject(folder), claude+".jsonl")
+	must(t, os.MkdirAll(filepath.Dir(dst), 0o700))
+	must(t, os.WriteFile(dst, []byte("mine\n"), 0o600))
 	err := Teleport(d, "claude", claude, folder, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatal(err)
@@ -126,8 +135,8 @@ func TestTeleportRefusesExisting(t *testing.T) {
 		t.Fatal("overwritten")
 	}
 	// a dangling symlink in the way is "existing" too
-	os.Remove(dst)
-	os.Symlink("/nonexistent/x", dst)
+	must(t, os.Remove(dst))
+	must(t, os.Symlink("/nonexistent/x", dst))
 	if err := Teleport(d, "claude", claude, folder, &bytes.Buffer{}); err == nil {
 		t.Fatal("wrote through a dangling link")
 	}
@@ -258,7 +267,7 @@ func TestRefusesOddContent(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "refusing") {
 			t.Errorf("%s: %v", id, err)
 		}
-		dir := filepath.Join(home, ".claude", "projects", ClaudeEncode(folder))
+		dir := filepath.Join(home, ".claude", "projects", ClaudeProject(folder))
 		if es, _ := os.ReadDir(dir); len(es) != 0 {
 			t.Errorf("%s left files: %v", id, es)
 		}
@@ -345,9 +354,9 @@ func TestGuestNamesWithEscapesAreNotListedOrCopied(t *testing.T) {
 
 func TestStaleTmpDoesNotBlock(t *testing.T) {
 	d, home, folder := env(t)
-	dir := filepath.Join(home, ".claude", "projects", ClaudeEncode(folder))
-	os.MkdirAll(dir, 0o700)
-	os.WriteFile(filepath.Join(dir, "."+claude+".jsonl.brig-tmp"), []byte("stale"), 0o600)
+	dir := filepath.Join(home, ".claude", "projects", ClaudeProject(folder))
+	must(t, os.MkdirAll(dir, 0o700))
+	must(t, os.WriteFile(filepath.Join(dir, "."+claude+".jsonl.brig-tmp"), []byte("stale"), 0o600))
 	if err := Teleport(d, "claude", claude, folder, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +378,7 @@ func TestRefusalLeavesNoDirs(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, ".claude", "projects")); err != nil {
 		t.Fatal("removed a dir it did not make")
 	}
-	if _, err := os.Stat(filepath.Join(home, ".claude", "projects", ClaudeEncode(folder))); err == nil {
+	if _, err := os.Stat(filepath.Join(home, ".claude", "projects", ClaudeProject(folder))); err == nil {
 		t.Fatal("left the project dir")
 	}
 }
@@ -406,8 +415,8 @@ func TestTeleportLongClaudePath(t *testing.T) {
 	d, home, _ := env(t)
 	folder := filepath.Join(t.TempDir(), strings.Repeat("d", 220))
 	src := filepath.Join(hd(t, d, "claude", folder), "projects", ClaudeProject("/Users/tester/work/"+strings.Repeat("d", 220)))
-	os.MkdirAll(src, 0o700)
-	os.WriteFile(filepath.Join(src, claude+".jsonl"), []byte(`{"cwd":"/Users/tester/work/`+strings.Repeat("d", 220)+`"}`+"\n"), 0o600)
+	must(t, os.MkdirAll(src, 0o700))
+	must(t, os.WriteFile(filepath.Join(src, claude+".jsonl"), []byte(`{"cwd":"/Users/tester/work/`+strings.Repeat("d", 220)+`"}`+"\n"), 0o600))
 	if err := Teleport(d, "claude", claude, folder, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}

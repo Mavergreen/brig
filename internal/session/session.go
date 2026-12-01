@@ -692,11 +692,16 @@ func (s *session) argv() []string {
 // command can be told from ssh's own. A Ctrl-C in the guest's terminal,
 // or a kill %1 at its shell, reaches the command; the traps (handlers,
 // which exec resets, unlike an ignore) keep sh alive to record what it
-// exited with.
+// exited with, for the signals kill sends (INT, TERM, QUIT, ABRT, USR1,
+// USR2, ALRM, PIPE). SIGHUP (a dropped ssh, or a hung-up guest shell)
+// goes in a file of its own beside the record, for the login shell
+// (shellScript), so that ssh's failure still shows. SIGKILL leaves
+// neither.
 const wrapper = `f=$2
 cd "$1" || { echo 125 > "$f" 2>/dev/null; exit 125; }
 shift 2
-trap : INT TERM
+trap : INT TERM QUIT ABRT USR1 USR2 ALRM PIPE
+trap 'echo 129 > "$f.hup" 2>/dev/null; exit 129' HUP
 "$@"
 s=$?
 echo "$s" > "$f" 2>/dev/null
