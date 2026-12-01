@@ -8,10 +8,12 @@ import (
 	"testing"
 
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
+// testDirs are brig's dirs, short enough for setup's sockets.
 func testDirs(t *testing.T) paths.Dirs {
-	r := t.TempDir()
+	r := testtmp.Short(t)
 	return paths.Dirs{Config: filepath.Join(r, "config"), State: filepath.Join(r, "state"), Data: filepath.Join(r, "data")}
 }
 

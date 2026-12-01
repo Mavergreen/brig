@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mavergreen/brig/internal/paths"
 	"github.com/Mavergreen/brig/internal/pidfile"
@@ -266,7 +268,7 @@ func TestBuildChecksSetupToolsOnlyWhenStale(t *testing.T) {
 
 // While packer runs, setup's dir records it, PID and start time, for the
 // sweep after a brig setup that was SIGKILLed; the record goes when
-// packer does.
+// packer does. Packer starts only once it is recorded.
 func TestPackerRecordedWhileItRuns(t *testing.T) {
 	bin, rec := t.TempDir(), t.TempDir()
 	script := "#!/bin/sh\ncp '" + filepath.Join(rec, pidfile.PackerFile) + "' '" + filepath.Join(rec, "seen") + "'\necho $$ > '" + filepath.Join(rec, "me") + "'\n"
@@ -274,6 +276,10 @@ func TestPackerRecordedWhileItRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	// however long brig takes to write the record (a loaded host)
+	saved := beforeRecord
+	defer func() { beforeRecord = saved }()
+	beforeRecord = func() { time.Sleep(300 * time.Millisecond) }
 	k := &packer{d: testDirs(t), out: io.Discard, rec: rec}
 	if err := k.run(context.Background(), rec, "version"); err != nil {
 		t.Fatal(err)
@@ -335,5 +341,34 @@ mkdir -p "$dst" && cp "$4" "$dst/" && echo installed > "$dst/$(basename "$4")_SH
 	}
 	if len(names) != 2 || names[0] != pinned || names[1] != pinned+"_SHA256SUM" {
 		t.Errorf("plugin dir holds %q, want the pinned plugin alone", names)
+	}
+}
+
+// A brig that dies before it has recorded packer (its end of the gate
+// closes without "go") never runs it.
+func TestPackerGateHoldsWithoutGo(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	fake := filepath.Join(dir, "packer")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, said := range []string{"", "nope\n"} {
+		gate, release, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("/bin/sh", "-c", packerGate, fake, "build")
+		c.ExtraFiles = []*os.File{gate}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		gate.Close()
+		io.WriteString(release, said)
+		release.Close()
+		err = c.Wait()
+		if _, serr := os.Stat(marker); serr == nil || err == nil {
+			t.Errorf("said %q: packer ran (wait %v)", said, err)
+		}
 	}
 }

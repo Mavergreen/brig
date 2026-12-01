@@ -18,6 +18,8 @@ import (
 	rpc "github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 	"golang.org/x/sys/unix"
+
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
 var testOwner = Owner{UID: 501, GID: 20}
@@ -271,10 +273,10 @@ type client struct {
 	target *nfsc.Target
 }
 
-// sockIn is a socket path in a fresh 0700 directory.
+// sockIn is a socket path in a fresh 0700 directory, short enough.
 func sockIn(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testtmp.Short(t)
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/Mavergreen/brig/internal/creds"
 	"github.com/Mavergreen/brig/internal/paths"
+	"github.com/Mavergreen/brig/internal/testtmp"
 )
 
 const (
@@ -58,7 +59,7 @@ func tokenServer(t *testing.T, expiresIn int) (url string, calls *atomic.Int32, 
 }
 
 func credsDirs(t *testing.T) paths.Dirs {
-	root := t.TempDir()
+	root := testtmp.Short(t)
 	return paths.Dirs{Config: filepath.Join(root, "c"), State: filepath.Join(root, "s"), Data: filepath.Join(root, "d")}
 }
 
