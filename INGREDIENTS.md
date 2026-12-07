@@ -24,6 +24,10 @@ versions as `YYYYMMDD.N` with no `-mavericks.N` axis: shipyard's
 `release-version.sh` derives it from the day brig's own code last changed.
 `UPSTREAM_VERSION` stays the declared `upstream` entry.
 
+## Trust
+
+- trust: deviates: its Go fetches verify TLS with the platform verifier and no ca-certs bundle, with no trust test of its own (shipyard QUEUE 219 part 3)
+
 ## The registry
 
 | Ingredient | Pinned in | Renovate | On bump |
