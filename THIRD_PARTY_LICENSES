@@ -60,7 +60,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ================================================================================
-github.com/cyphar/filepath-securejoin@v0.2.5 (LICENSE)
+github.com/cyphar/filepath-securejoin (LICENSE)
 ================================================================================
 
 Copyright (C) 2014-2015 Docker Inc & Go Authors. All rights reserved.
@@ -93,7 +93,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-github.com/go-git/go-billy/v5@v5.6.0 (LICENSE)
+github.com/go-git/go-billy/v5 (LICENSE)
 ================================================================================
 
                                  Apache License
@@ -299,7 +299,7 @@ github.com/go-git/go-billy/v5@v5.6.0 (LICENSE)
    limitations under the License.
 
 ================================================================================
-github.com/hashicorp/golang-lru/v2@v2.0.7 (LICENSE)
+github.com/hashicorp/golang-lru/v2 (LICENSE)
 ================================================================================
 
 Copyright (c) 2014 HashiCorp, Inc.
@@ -668,7 +668,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
       the Mozilla Public License, v. 2.0.
 
 ================================================================================
-github.com/rasky/go-xdr@v0.0.0-20170124162913-1a41d1a06c93 (LICENSE)
+github.com/rasky/go-xdr (LICENSE)
 ================================================================================
 
 Copyright (c) 2012-2014 Dave Collins <dave@davec.name>
@@ -685,7 +685,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ================================================================================
-github.com/willscott/go-nfs-client@v0.0.0-20240104095149-b44639837b00 (LICENSE_BSD-2.txt)
+github.com/willscott/go-nfs-client (LICENSE_BSD-2.txt)
 ================================================================================
 
 Go-nfs-client version 0.1
@@ -706,7 +706,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 
 
 ================================================================================
-github.com/willscott/go-nfs-client@v0.0.0-20240104095149-b44639837b00 (NOTICE.txt)
+github.com/willscott/go-nfs-client (NOTICE.txt)
 ================================================================================
 
 Go-nfs-client version 0.1
@@ -719,7 +719,7 @@ This product may include a number of subcomponents with separate copyright notic
 
 
 ================================================================================
-golang.org/x/sys@v0.24.0 (LICENSE)
+golang.org/x/sys (LICENSE)
 ================================================================================
 
 Copyright 2009 The Go Authors.
@@ -751,7 +751,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-golang.org/x/sys@v0.24.0 (PATENTS)
+golang.org/x/sys (PATENTS)
 ================================================================================
 
 Additional IP Rights Grant (Patents)
