@@ -685,7 +685,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ================================================================================
-github.com/willscott/go-nfs-client@v0.0.0-20240104095149-b44639837b00 (LICENSE_BSD-2.txt)
+github.com/willscott/go-nfs-client@v0.0.0-20261119163802-435f28074572 (LICENSE_BSD-2.txt)
 ================================================================================
 
 Go-nfs-client version 0.1
@@ -706,7 +706,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 
 
 ================================================================================
-github.com/willscott/go-nfs-client@v0.0.0-20240104095149-b44639837b00 (NOTICE.txt)
+github.com/willscott/go-nfs-client@v0.0.0-20261119163802-435f28074572 (NOTICE.txt)
 ================================================================================
 
 Go-nfs-client version 0.1
