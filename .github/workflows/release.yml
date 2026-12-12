@@ -20,7 +20,7 @@ permissions:
 # spec: mavergreen-conventions SKILL.md "Release workflow" -- a run that can publish is alone in its group
 concurrency:
   group: >-
-    release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+    release-${{ (github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
