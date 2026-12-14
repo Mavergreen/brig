@@ -42,6 +42,7 @@ gen() {
     LC_ALL=C sort -u | while read -r mod dir; do
       section "$mod" "$dir"
     done
+    [ $? -eq 0 ] || return 1
   section "github.com/willscott/go-nfs@v0.0.4, vendored in internal/third_party/go-nfs" internal/third_party/go-nfs
 }
 
