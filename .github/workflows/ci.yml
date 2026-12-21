@@ -42,7 +42,7 @@ jobs:
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
-      - name: Every pin is in its release's SHA256SUMS
+      - name: Every pin is in its release's SHA256SUMS, and pinned after what its pkg requires
         run: go test -count=1 -tags net ./pins/
 
   required:
