@@ -120,6 +120,15 @@ jobs:
           digest="$(sh "$SHIPYARD_SCRIPTS/release-state.sh")"
           sh "$SHIPYARD_SCRIPTS/release-state-record.sh" --notes-file "$DIST/RELEASE_NOTES.md" --digest "$digest"
           cat "$DIST/RELEASE_NOTES.md"
+      # spec: mavergreen-conventions SKILL.md "Host archives" -- the archive is judged before it is uploaded, as every
+      #       family release's is (shipyard QUEUE 391); its ELF libc++ facts read with shipyard's own fetched clang22
+      - name: Artifact conformance
+        env:
+          VER: ${{ needs.ver.outputs.version }}
+        run: |
+          set -eu
+          facts="$(sh "$SHIPYARD_SCRIPTS/artifact-facts.sh" "$DIST" "$VER")"
+          printf '%s\n' "$facts" | sh "$SHIPYARD_SCRIPTS/check-artifact-conformance.sh"
       - name: The build must not have written into the source tree
         run: sh "$SHIPYARD_SCRIPTS/assert-tree-clean.sh"
       - uses: actions/upload-artifact@v7
