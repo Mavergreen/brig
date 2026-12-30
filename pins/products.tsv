@@ -26,6 +26,6 @@ node24	Mavergreen/nodejs-24	24.24.0-mavericks.16	nodejs-24.24.0-mavericks.16.pkg
 fd	Mavergreen/fd	10.5.0-mavericks.47	fd-10.5.0-mavericks.47.pkg	efb0af044b5af63af2fc5088ecef26d5ec3dfcaf1b8cdb3eddaddfd1294174ef
 pi	Mavergreen/pi	1.9.1-mavericks.3	pi-1.9.1-mavericks.3.pkg	e36a300b8067caad39ea72c7c3d930724e69164438adbd7563f70ead5d465cba
 cmake	Mavergreen/cmake	4.5.2-mavericks.13	cmake-4.5.2-mavericks.13.pkg	6289e38f5be15f7380bef29428c5eb0caaeed2444ebd28d1c4c4b0c9399f17d2
-shipyard	Mavergreen/shipyard	v1.0.1288	mavericks-shipyard-1.0.1288.pkg	cf1d92e62b2ca56de15fbac5b6fa78106111c3c35f47211b30fdc71f0f51ce58
+shipyard	Mavergreen/shipyard	v1.0.1295	mavericks-shipyard-1.0.1295.pkg	8cc693ed048ee12a106da363b1f34d933994ec3d3bcfcc37fb5df9e87b1541a3
 longboat	Mavergreen/longboat	20261202.47	longboat-20261202.47.pkg	aef1757f9852263b60d912b029d45c378df176569c874bf98bd9cecba5cc5928
 clang22	Mavergreen/clang-22	22.1.8-mavericks.52	mavericks-clang-22-native-22.1.8-mavericks.52.pkg	3f0b35c4f22fcfcfcd327b8add40025a01944c83228c1ca0d56ebfdb89535ba8
